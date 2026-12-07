@@ -1,5 +1,13 @@
-"""Build the Windows x64 installer with CPython 3.12 x64, uv and Inno Setup 6.
+"""上游 1.3.0 的 Windows x64 安装包脚本（CPython 3.12 x64 + uv + Inno Setup 6）。
 
+⚠ 当前不能直接用于本分支发布：
+- copy_application() 的 payload 不含本分支依赖的 wisland/ui/assets/*.png 与
+  wisland/resources/japanese_chinese.json，缺了会没有品牌图标和内置日中词库；
+- --version 默认写死 1.3.0；
+- windows.iss 的 AppPublisherURL 仍指向上游仓库。
+要发布安装包需先补齐资源、版本号与发布者信息，并实测通过后才能使用。
+
+用法（仅作上游参考）：
 python packaging/build_installer.py --iscc C:\\tools\\Inno\\ISCC.exe --output dist
 """
 import argparse

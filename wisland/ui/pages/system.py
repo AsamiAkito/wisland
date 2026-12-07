@@ -8,7 +8,7 @@ from ...core.bg import run_bg
 from ..anim import clamp
 from ..theme import G, W, icon_font, theme, ui_font
 from ..widgets import (Card, Hoverable, IconButton, Label, PillButton, ScrollArea, Segmented, Slider, Sparkline,
-                       Themed, Tile, fmt_bytes, hbox, painter, vbox)
+                       Themed, Tile, UsageBar, fmt_bytes, hbox, painter, vbox)
 from .base import Page
 
 Qt = QtCore.Qt
@@ -60,7 +60,8 @@ def styled_menu(parent=None) -> QtWidgets.QMenu:
     m.setWindowFlag(Qt.WindowType.NoDropShadowWindowHint)
     bg, fg, sel = theme.menu_qss()
     m.setStyleSheet(
-        f"QMenu{{background:{bg};border-radius:14px;padding:6px;color:{fg};font-family:'HarmonyOS Sans','Microsoft YaHei UI';font-size:13px}}"
+        f"QMenu{{background:{bg};border-radius:14px;padding:6px;color:{fg};"
+        f"font-family:{theme.font_css()};font-size:13px}}"
         f"QMenu::item{{padding:6px 22px 6px 14px;border-radius:9px}}"
         f"QMenu::item:selected{{background:{sel}}}"
         f"QMenu::item:disabled{{color:gray}}"
@@ -70,7 +71,7 @@ def styled_menu(parent=None) -> QtWidgets.QMenu:
 
 
 class ControlsPage(Page):
-    key, glyph, title, height = "ctl", G.SLIDERS, "控制", 180
+    key, glyph, title, height = "ctl", G.SLIDERS, "控制", 202
 
     def __init__(self, ctx):
         super().__init__(ctx)
@@ -84,13 +85,18 @@ class ControlsPage(Page):
         self.proxy = Tile(G.GLOBE, "系统代理")
         self.tun = Tile(G.BOLT, "TUN 模式")
         self._radio = {}
+        self._wifi_connected: bool | None = None
+        self._wifi_bars: int | None = None
         self._clash = {}
+        self._render_wifi()
         self.wifi.clicked.connect(lambda: self._toggle("wifi"))
         self.bt.clicked.connect(lambda: self._toggle("bt"))
         self.proxy.clicked.connect(lambda: ctx.clash.set_sysproxy(not self._clash.get("sysproxy")))
         self.tun.clicked.connect(lambda: ctx.clash.set_tun(not self._clash.get("tun")))
         grid = QtWidgets.QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(8)
+        grid.setColumnMinimumWidth(0, 140)  # 留出完整的 WLAN 状态和信号文字
         for i, t in enumerate((self.wifi, self.bt, self.proxy, self.tun)):
             grid.addWidget(t, i // 2, i % 2)
 
@@ -108,7 +114,16 @@ class ControlsPage(Page):
         openv.clicked.connect(lambda: ctx.clash.open_app())
         self.card.setLayout(vbox(hbox(self.clash_state, None, self.speed, openv, spacing=6),
                                  hbox(self.mode, None, self.node, spacing=8), spacing=6, margins=(14, 10, 10, 10)))
-        left = vbox(self.vol, self.bri, self.card, None, spacing=8)
+        # 订阅流量：仅 Clash 运行中且读得到配额时显示
+        self.sub_text = Label("", 11, level=2, num=True)
+        self.sub_pct = Label("", 11, level=2, num=True,
+                             align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.sub_bar = UsageBar()
+        self.sub_usage = QtWidgets.QWidget()
+        self.sub_usage.setLayout(vbox(hbox(self.sub_text, None, self.sub_pct, spacing=6),
+                                      self.sub_bar, spacing=4, margins=(14, 0, 10, 0)))
+        self.sub_usage.hide()
+        left = vbox(self.vol, self.bri, self.card, self.sub_usage, None, spacing=8)
         for w in (self.card, self.proxy, self.tun):
             w.hide()
         gw = QtWidgets.QWidget()
@@ -153,13 +168,38 @@ class ControlsPage(Page):
 
     def set_radio(self, d: dict):
         self._radio = d
-        self.wifi.set_state(bool(d.get("wifi_on")),
-                            (d.get("wifi_ssid") or ("已开启" if d.get("wifi_on") else "已关闭"))
-                            + (f" · {d['wifi_signal']}%" if d.get("wifi_signal") and d.get("wifi_ssid") else ""),
-                            d.get("wifi_available", True))
+        self._render_wifi()
         bt_ok = d.get("bt_available", True)
         self.bt.set_state(bool(d.get("bt_on")),
                           ("已开启" if d.get("bt_on") else "已关闭") if bt_ok else "未检测到 · 点击打开设置", bt_ok)
+
+    def set_wifi_status(self, connected: bool | None, bars: int | None):
+        self._wifi_connected = connected
+        self._wifi_bars = bars
+        self._render_wifi()
+
+    def _render_wifi(self):
+        radio_on = self._radio.get("wifi_on")
+        radio_available = self._radio.get("wifi_available", True)
+        connected = self._wifi_connected
+        bars = self._wifi_bars
+        radio_off = radio_available and radio_on is False
+        if radio_off:
+            sub = detail = "已关闭"
+        elif connected is True:
+            sub = "已连接"
+            if type(bars) is int and 0 <= bars <= 5:
+                sub += f" {bars}/5"
+                detail = f"已连接，信号强度 {bars}/5 格"
+            else:
+                detail = "已连接，信号强度未知"
+        elif connected is False:
+            sub = detail = "未连接"
+        else:
+            sub = detail = "连接未知" if radio_available else "未检测到"
+        self.wifi.set_state(not radio_off and (radio_on is True or connected is True), sub, radio_available)
+        self.wifi.setToolTip(f"WLAN {detail}")
+        self.wifi.setAccessibleName(f"WLAN，{detail}")
 
     def set_clash(self, d: dict):
         self._clash = d
@@ -182,6 +222,15 @@ class ControlsPage(Page):
             self.clash_state.setText("Clash 未运行")
             self.speed.setText(d.get("error") or "")
             self.node.set_text("—")
+        sub = d.get("sub") or {}
+        used, total = int(sub.get("used") or 0), int(sub.get("total") or 0)
+        if ok and total > 0:
+            self.sub_usage.show()
+            self.sub_text.setText(f"已用 {fmt_bytes(used)} / {fmt_bytes(total)}")
+            self.sub_pct.setText(f"{round(used / total * 100)}%")
+            self.sub_bar.set_value(used / total)
+        else:
+            self.sub_usage.hide()
 
     def _node_menu(self):
         d = self._clash
@@ -206,6 +255,9 @@ class ControlsPage(Page):
         super().on_show()
         self.ctx.brightness.refresh()
         self.ctx.radio.refresh()
+        wifi = getattr(self.ctx, "wifi", None)
+        if wifi is not None:
+            wifi.refresh()
 
 
 # ======================================================================== 窗口切换

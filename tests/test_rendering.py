@@ -16,7 +16,9 @@ from wisland.ui.shape import anchored_path, body_path, edge_corners, neck_path
 
 
 class RenderingTests(unittest.TestCase):
-    def test_animated_background_preserves_upstream_capture_rate(self):
+    def test_size_animation_reuses_background_and_real_motion_requests_high_rate(self):
+        # 本分支：尺寸 / 弹簧动画复用同一张背景，不再触发高频截图；
+        # 只有真实位移（拖动、让位、吸附 / 贴边过渡）才提高采样频率。
         from unittest.mock import Mock
 
         screen = Mock()
@@ -29,29 +31,43 @@ class RenderingTests(unittest.TestCase):
             expanded=True,
             sw=SimpleNamespace(rest=False),
             sh=SimpleNamespace(rest=False),
+            hug=SimpleNamespace(rest=True, x=0.0),
+            _avoid=SimpleNamespace(rest=True, x=0.0),
             body=QtCore.QRectF(180, 100, 640, 400),
             _win_origin=QtCore.QPoint(),
             path=body_path(QtCore.QRectF(180, 100, 640, 400), (0, 0, 30, 30)),
             scr=screen,
             backdrop=backdrop,
             target_size=lambda: (640, 400),
-            _anchor_along=lambda w, h: 500,
+            _anchor_along=lambda w, h, off=0.0: 500,
             _center_on_edge=lambda edge, along, gap, w, h: QtCore.QPointF(along, 100 + h / 2),
+            size=lambda: QtCore.QSize(1200, 900),
             capture_visible=lambda: False,
         )
         with patch("wisland.ui.island.cfg.get", return_value=8):
+            # 展开态尺寸仍在过渡（sw/sh 未静止），但没有真实位移：保持低频 1/8
             Island._request_backdrop(window)
-            self.assertEqual(backdrop.request.call_args.args[2], 1 / 40)
+            self.assertEqual(backdrop.request.call_args.args[2], 1 / 8)
+
+            # 参与截图时会临时排除自己（截图模式，不是尺寸动画导致的提高）
             window.capture_visible = lambda: True
             Island._request_backdrop(window)
-            self.assertEqual(backdrop.request.call_args.args[2], 1 / 40)
-            window.sw.rest = window.sh.rest = True
-            Island._request_backdrop(window)
             self.assertEqual(backdrop.request.call_args.args[2], 1 / 1.5)
+            window.capture_visible = lambda: False
+
+            # 让位 / 贴边弹簧造成真实位移：提高采样频率
+            window._avoid.rest = False
+            Island._request_backdrop(window)
+            self.assertEqual(backdrop.request.call_args.args[2], 1 / 40)
+            window._avoid.rest = True
+
+            # 拖动：始终高频
             window.mode = "drag"
             Island._request_backdrop(window)
             self.assertEqual(backdrop.request.call_args.args[2], 1 / 40)
             window.mode = "anchored"
+
+            # 兜底：背景未覆盖所需区域时，即使处于低频也标记 urgent
             backdrop.covers.return_value = False
             Island._request_backdrop(window)
             self.assertTrue(backdrop.request.call_args.kwargs["urgent"])
@@ -73,7 +89,8 @@ class RenderingTests(unittest.TestCase):
         timer.setInterval(33)
         rest = SimpleNamespace(rest=True)
         moving = SimpleNamespace(rest=False)
-        window = SimpleNamespace(timer=timer, mode="anchored", sw=moving, sh=rest, poke=rest)
+        window = SimpleNamespace(timer=timer, mode="anchored", sw=moving, sh=rest, poke=rest,
+                                 hug=rest, _avoid=rest)
         window._set_frame_interval = lambda interval: Island._set_frame_interval(window, interval)
         with (
             patch.object(timer, "isActive", return_value=True),

@@ -1,4 +1,8 @@
-"""Provider-reported usage. Only aggregate DeepSeek counts are stored locally."""
+# -*- coding: utf-8 -*-
+"""接口返回的 token 用量：本地只保存 DeepSeek 官方接口的累计输入 / 输出。
+
+余额、Codex 额度等查询只读本机数据或官方接口，不写入任何账号信息。
+"""
 from __future__ import annotations
 
 import json

@@ -1,3 +1,7 @@
+# -*- coding: utf-8 -*-
+"""极简细边：四个贴边方向的尺寸、绘制、命中与悬停展开。"""
+from __future__ import annotations
+
 import unittest
 from unittest.mock import patch
 
@@ -16,7 +20,7 @@ class EdgeStripTests(unittest.TestCase):
     def test_strip_bounds_and_hover_on_each_edge(self):
         for edge in ("top", "bottom", "left", "right"):
             settings = {"edge": edge, "edge_strip": True, "expand_mode": "hover",
-                        "hover_expand_ms": 0, "collapse_delay_ms": 0}
+                        "hover_expand": True, "hover_expand_ms": 0, "collapse_delay_ms": 0}
             with self.subTest(edge=edge), patch.dict(cfg.data, island=settings), patch.object(cfg, "save"):
                 island = Island([Page()])
                 try:
@@ -47,7 +51,13 @@ class EdgeStripTests(unittest.TestCase):
                     self.assertFalse(island.expanded)
                     self.assertEqual(island.target_size(), (bounds.width(), bounds.height()))
                     island.set_edge_strip(False)
-                    self.assertEqual(island.target_size(), island.compact.size_hint())
+                    self.assertEqual(island.target_size(),
+                                     island.compact.size_hint(vertical=edge in ("left", "right")))
                 finally:
                     island.timer.stop()
+                    island.backdrop.stop()
                     island.deleteLater()
+
+
+if __name__ == "__main__":
+    unittest.main()

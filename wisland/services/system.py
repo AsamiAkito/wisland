@@ -14,23 +14,9 @@ from ctypes import wintypes as W
 
 from PySide6 import QtCore, QtGui
 
-from wisland.core.bg import launch, run_hidden, ui
+from wisland.core.bg import launch, run_bg, ui
 
-
-def _decode(data: bytes) -> str:
-    """netsh 等命令输出：先试 UTF-8，再按 OEM 代码页（中文系统为 cp936）。"""
-    if not data:
-        return ""
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
-    for enc in (f"cp{ctypes.windll.kernel32.GetOEMCP()}", "mbcs", "gbk"):
-        try:
-            return data.decode(enc)
-        except Exception:  # noqa: BLE001
-            continue
-    return data.decode("utf-8", "replace")
+from .wifi_status import wifi_status
 
 
 # ======================================================================
@@ -49,8 +35,10 @@ except Exception:  # noqa: BLE001
 
 
 class RadioService(QtCore.QObject):
-    """changed(dict): {wifi_on, wifi_ssid, wifi_signal(int % 或 None), bt_on,
-    wifi_available, bt_available}"""
+    """changed(dict): {wifi_on, bt_on, wifi_available, bt_available}
+
+    本服务只读取无线电的开 / 关；连接状态和信号由 WifiStatusService 提供。
+    """
 
     changed = QtCore.Signal(dict)
     # 只读开关状态（Radio API，开销很小）；控制页打开时会立即刷新一次
@@ -59,8 +47,8 @@ class RadioService(QtCore.QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         ui(lambda: None)
-        self.state: dict = {"wifi_on": False, "wifi_ssid": "", "wifi_signal": None,
-                            "bt_on": False, "wifi_available": False, "bt_available": False}
+        self.state: dict = {"wifi_on": False, "bt_on": False,
+                            "wifi_available": False, "bt_available": False}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -151,8 +139,6 @@ class RadioService(QtCore.QObject):
                     st["bt_on"] = st["bt_on"] or on
         except Exception:  # noqa: BLE001
             traceback.print_exc()
-        # 不再调用 netsh wlan 读取 Wi-Fi 名称：Windows 11 24H2 起它算作「访问位置」，
-        # 每次轮询任务栏都会闪位置图标。
         self.state = st
         if st != self._last_emit:
             self._last_emit = dict(st)
@@ -185,6 +171,41 @@ class RadioService(QtCore.QObject):
     def set_bluetooth(self, on: bool):
         if _Radio is not None:
             self._set(int(_RK.BLUETOOTH), bool(on))
+
+
+class WifiStatusService(QtCore.QObject):
+    """定时读取连接状态和信号格数，供控制页使用。"""
+
+    changed = QtCore.Signal(object, object)
+    POLL_MS = 5000
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        ui(lambda: None)
+        self._busy = False
+        self._last = None
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(self.POLL_MS)
+        self._timer.timeout.connect(self.refresh)
+
+    def start(self):
+        self._timer.start()
+        self.refresh()
+
+    def stop(self):
+        self._timer.stop()
+
+    def refresh(self):
+        if not self._timer.isActive() or self._busy:
+            return
+        self._busy = True
+        run_bg(wifi_status, on_done=self._finish, on_error=lambda _error: self._finish((None, None)))
+
+    def _finish(self, state):
+        self._busy = False
+        if self._timer.isActive() and state != self._last:
+            self._last = state
+            self.changed.emit(*state)
 
 
 # ======================================================================
@@ -627,7 +648,12 @@ class WindowService(QtCore.QObject):
         except Exception:  # noqa: BLE001
             return False
 
-    def foreground_is_fullscreen(self, own_hwnd=None) -> bool:
+    def foreground_is_fullscreen(self, own_hwnd=None, screen_hwnd=None) -> bool:
+        """前台窗口是否铺满了整块显示器（游戏 / 全屏视频）。
+
+        参照显示器默认取前台窗口所在的那块；给定 screen_hwnd 时改用该窗口所在的显示器，
+        这样多显示器下游戏全屏在别的屏，灵动岛所在屏（任务栏正常显示）不会误判成全屏。
+        """
         try:
             fg = _u32.GetForegroundWindow()
             if not fg or fg == _u32.GetShellWindow():
@@ -647,7 +673,7 @@ class WindowService(QtCore.QObject):
                 return False
             mi = _MONITORINFO()
             mi.cbSize = ctypes.sizeof(_MONITORINFO)
-            hm = _u32.MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+            hm = _u32.MonitorFromWindow(screen_hwnd or fg, MONITOR_DEFAULTTONEAREST)
             if not hm or not _u32.GetMonitorInfoW(hm, ctypes.byref(mi)):
                 return False
             m = mi.rcMonitor

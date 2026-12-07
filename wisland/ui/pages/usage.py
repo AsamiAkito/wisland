@@ -1,4 +1,5 @@
-"""账户用量页。每个数据源独立刷新，网络查询均在后台运行。"""
+# -*- coding: utf-8 -*-
+"""账户用量页：DeepSeek 余额 / 累计 token，Codex 最近会话与额度。每个数据源独立刷新，网络查询均在后台运行。"""
 from __future__ import annotations
 
 import time

@@ -1,3 +1,7 @@
+# -*- coding: utf-8 -*-
+"""板块过滤后的页面栈，以及跨屏拖动 / 显示器记忆。"""
+from __future__ import annotations
+
 import unittest
 from unittest.mock import Mock, patch
 
@@ -18,21 +22,27 @@ class DesktopTests(unittest.TestCase):
             override.start()
             self.addCleanup(override.stop)
 
-    def make_island(self):
+    def make_island(self, hidden=()):
         pages = []
         for key in ("home", "stock", "weather", "trans"):
             page = Page()
             page.key = page.title = key
             pages.append(page)
-        island = Island(pages)
+        hidden = set(hidden)
+
+        def visible(key):
+            return key not in hidden
+
+        island = Island(pages, visible_fn=visible)
+        island.hidden_tabs = hidden
+        self.addCleanup(island.backdrop.stop)
         self.addCleanup(island.deleteLater)
         self.addCleanup(island.timer.stop)
         return island
 
     def test_filtered_navigation_selects_the_matching_stack_widget(self):
         cfg.set("island.last_tab", "stock")
-        cfg.set("island.hidden_pages", ["stock"])
-        island = self.make_island()
+        island = self.make_island(hidden={"stock"})
         self.assertEqual(island.nav.keys(), ["home", "weather", "trans"])
         self.assertEqual(island.stack.currentWidget().key, "home")
 
@@ -42,12 +52,12 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(island.expanded)
         self.assertEqual(island.stack.currentWidget().key, "trans")
 
-        cfg.set("island.hidden_pages", ["stock", "trans"])
-        island.refresh_pages()
+        island.hidden_tabs.update({"stock", "trans"})
+        island.apply_page_visibility()
         self.assertEqual(island.nav.current(), "home")
         self.assertEqual(island.stack.currentWidget().key, "home")
-        cfg.set("island.hidden_pages", [])
-        island.refresh_pages()
+        island.hidden_tabs.clear()
+        island.apply_page_visibility()
         island.nav.set_current("stock", emit=True)
         self.assertEqual(island.stack.currentWidget().key, "stock")
 
@@ -83,3 +93,7 @@ class DesktopTests(unittest.TestCase):
         island._screen_removed(secondary)
         self.assertIs(island.scr, primary)
         self.assertIs(island._pick_screen(), primary)
+
+
+if __name__ == "__main__":
+    unittest.main()
