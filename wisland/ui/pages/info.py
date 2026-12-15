@@ -8,7 +8,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ...core.config import cfg
 from ..anim import clamp
-from ..theme import G, W, theme, ui_font
+from ..theme import FLUENT_FAMILY, G, W, glyph_font, theme, ui_font
 from ..widgets import (Card, Hoverable, IconButton, Label, LineEdit, PillButton, ScrollArea, Segmented,
                        Sparkline, Themed, hbox, painter, vbox)
 from .base import Page
@@ -257,7 +257,7 @@ class GlyphLabel(QtWidgets.QWidget, Themed):
     def __init__(self, px: int, parent=None):
         super().__init__(parent)
         self.px = px
-        self.glyph = ("", "Segoe Fluent Icons")
+        self.glyph = ("", FLUENT_FAMILY)
         self.setFixedSize(px + 10, px + 10)
         self._hook_theme()
 
@@ -267,10 +267,7 @@ class GlyphLabel(QtWidgets.QWidget, Themed):
 
     def paintEvent(self, e):
         p = painter(self)
-        f = QtGui.QFont()
-        f.setFamilies([self.glyph[1], "Segoe Fluent Icons", "Segoe UI Symbol"])
-        f.setPixelSize(self.px)
-        p.setFont(f)
+        p.setFont(glyph_font(self.px, self.glyph[1]))
         p.setPen(theme.text(0.9))
         p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.glyph[0])
 
@@ -300,10 +297,7 @@ class Hourly(QtWidgets.QWidget, Themed):
                        (dt.datetime.fromtimestamp(it.get("time", 0) + self.tz, dt.timezone.utc) if self.tz is not None
                         else dt.datetime.fromtimestamp(it.get("time", 0))).strftime("%H时"))
             g, fam = weather_glyph(it.get("icon"))
-            f = QtGui.QFont()
-            f.setFamilies([fam, "Segoe Fluent Icons", "Segoe UI Symbol"])
-            f.setPixelSize(19)
-            p.setFont(f)
+            p.setFont(glyph_font(19, fam))
             p.setPen(theme.text(0.9))
             p.drawText(QtCore.QRectF(x, 18, cw, 28), Qt.AlignmentFlag.AlignCenter, g)
             p.setFont(ui_font(13, W.DemiBold, num=True))
@@ -347,10 +341,7 @@ class Daily(QtWidgets.QWidget, Themed):
             p.setPen(theme.text())
             p.drawText(QtCore.QRectF(0, y, 44, rh), Qt.AlignmentFlag.AlignVCenter, name)
             g, fam = weather_glyph(it.get("icon"))
-            f = QtGui.QFont()
-            f.setFamilies([fam, "Segoe Fluent Icons", "Segoe UI Symbol"])
-            f.setPixelSize(16)
-            p.setFont(f)
+            p.setFont(glyph_font(16, fam))
             p.drawText(QtCore.QRectF(44, y, 26, rh), Qt.AlignmentFlag.AlignCenter, g)
             p.setFont(ui_font(12, num=True))
             p.setPen(theme.text2())
@@ -378,7 +369,7 @@ class CityChip(Hoverable):
         super().__init__(parent)
         self.idx, self.name = idx, name
         self.temp = ""
-        self.glyph = ("", "Segoe Fluent Icons")
+        self.glyph = ("", FLUENT_FAMILY)
         self.selected = False
         self.default = idx == 0
         self.setFixedHeight(30)
@@ -407,10 +398,7 @@ class CityChip(Hoverable):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(c)
             p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
-        f = QtGui.QFont()
-        f.setFamilies([self.glyph[1], "Segoe Fluent Icons", "Segoe UI Symbol"])
-        f.setPixelSize(14)
-        p.setFont(f)
+        p.setFont(glyph_font(14, self.glyph[1]))
         p.setPen(theme.text(0.9))
         p.drawText(QtCore.QRectF(r.x() + 8, r.y(), 18, r.height()), Qt.AlignmentFlag.AlignCenter, self.glyph[0])
         p.setFont(ui_font(12.5, W.DemiBold))

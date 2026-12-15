@@ -116,6 +116,8 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("wisland")
     bg.init()
+    from .ui.theme import resolve_icon_fonts
+    resolve_icon_fonts()            # 在任何控件读取图标码位前确定图标字体（Win10 无 Fluent 字体）
 
     lock = QtCore.QLockFile(str(DATA_DIR / "wisland.lock"))
     lock.setStaleLockTime(0)

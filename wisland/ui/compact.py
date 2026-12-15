@@ -11,7 +11,7 @@ import time
 from PySide6 import QtCore, QtGui
 
 from .anim import clamp, ease_out
-from .theme import KIND_COLORS, G, W, icon_font, theme, ui_font
+from .theme import KIND_COLORS, G, W, glyph_font, icon_font, theme, ui_font
 from .widgets import rounded_pixmap
 
 Qt = QtCore.Qt
@@ -562,10 +562,7 @@ class CompactView:
             fm = QtGui.QFontMetrics(p.font())
             tw = fm.horizontalAdvance(temp)
             p.drawText(QtCore.QRectF(x - tw, r.y(), tw + 2, r.height()), Qt.AlignmentFlag.AlignVCenter, temp)
-            f = icon_font(13)
-            if fam:
-                f.setFamilies([fam, "Segoe Fluent Icons", "Segoe UI Symbol"])
-            p.setFont(f)
+            p.setFont(glyph_font(13, fam or None))
             p.drawText(QtCore.QRectF(x - tw - 22, r.y(), 20, r.height()), Qt.AlignmentFlag.AlignCenter, glyph)
 
     def _paint_media(self, p, r, a):
