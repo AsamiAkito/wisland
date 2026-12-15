@@ -531,6 +531,13 @@ def main():
             pass
     fs_timer = QtCore.QTimer(app, interval=1000, timeout=check_fullscreen)
 
+    # ---------------- 前台窗口切换时恢复置顶（事件驱动，不轮询） ----------------
+    from .services.zorder import TopmostKeeper
+    topmost_keeper = TopmostKeeper(
+        lambda: int(island.winId()),
+        lambda: island.isVisible() and not getattr(island, "_fs_hidden", False))
+    topmost_keeper.start()
+
     # ---------------- 启动 ----------------
     island.show()
     for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.windows, ctx.notify,
@@ -545,6 +552,7 @@ def main():
     fs_timer.start()
 
     def shutdown():
+        topmost_keeper.stop()
         ctx.live.stop(wait=True)
         for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.notify, ctx.stocks,
                   ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn):
