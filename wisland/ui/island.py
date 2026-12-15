@@ -407,6 +407,10 @@ class Island(QtWidgets.QWidget):
             self.show_page(page)
         if not self.expanded:
             self.expanded = True
+            # 清掉上一次展开留下的"不回落"状态：目标尺寸没变时它会把还很小的形状直接钉到最终尺寸，
+            # 结果除了启动后第一次，之后每次展开都没有过渡动画
+            self._floor_t.clear()
+            self._floor_on.clear()
             self.compact_a.to(0, 900, 1.0)
             self.poke.snap(0.0)                       # 展开时清掉按压形变
             w, h = self.target_size()
