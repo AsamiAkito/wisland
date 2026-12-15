@@ -402,22 +402,77 @@ class PetWidget(QtWidgets.QWidget):
         self.face = PetFace()
         self.scale = scale
         self.setMinimumWidth(round(64 * scale))
-        self._t = QtCore.QTimer(self, interval=16, timeout=self.update)
+        self._sig = None            # 上一次触发重绘时的「输入签名」（视线目标、是否靠近等）
+        self._last_wander = 0.0     # 闲逛模式下上次重绘的时间（用于限到 ~30fps）
+        # 整个岛是一块大的半透明分层窗口（CPU 绘制），任何子控件 update() 都会连同
+        # 下面的毛玻璃一起重绘，所以定时器只负责「判断」，画面真有变化才 update()
+        self._t = QtCore.QTimer(self, interval=16, timeout=self._tick)
         self._t.setTimerType(Qt.TimerType.PreciseTimer)
         theme.changed.connect(self.update)
 
     def showEvent(self, e):
+        self._sig = None            # 重新显示后强制画一帧
         self._t.start()
 
     def hideEvent(self, e):
         self._t.stop()
 
-    def paintEvent(self, e):
-        p = painter(self)
+    def _inputs(self):
+        """当前光标相对形象中心的位置 + 是否在附近。"""
         c = QtCore.QRectF(self.rect()).center()
         gc = QtCore.QPointF(self.mapToGlobal(c.toPoint()))
-        look = QtCore.QPointF(QtGui.QCursor.pos()) - gc
-        near = self.rect().adjusted(-24, -24, 24, 24).contains(self.mapFromGlobal(QtGui.QCursor.pos()))
+        cur = QtGui.QCursor.pos()
+        look = QtCore.QPointF(cur) - gc
+        near = self.rect().adjusted(-24, -24, 24, 24).contains(self.mapFromGlobal(cur))
+        return c, look, near
+
+    def _tick(self, now: float | None = None) -> bool:
+        """每 16ms 判断一次：画面真的会变才 update()，返回是否触发了重绘。
+
+        PetFace 的时间相关输入（见 compact.PetFace._step / paint）：
+          1. 弹簧（视线、眼睑、放大、形变、腮红）——没到静止就要逐帧推进；
+          2. 眨眼：now >= blink_at 起到眨完并重排期之间；
+          3. 惊讶：surprise_until 之前，以及结束后还要补画一帧回到默认；
+          4. 困倦：60 秒没人理后 tired 目标变化；
+          5. 闲逛：光标远离（|x|>420*s）时视线按 sin(时间) 漂移——持续运动，降到 ~30fps；
+          6. 爱心脉动 / 大笑弹跳：sin(时间) 直接参与绘制，表情期间逐帧。
+        其余情况（光标不动、表情稳定、弹簧静止）完全不重绘。"""
+        f = self.face
+        now = time.monotonic() if now is None else now
+        _, look, near = self._inputs()
+        s = self.scale
+        wander = (not near) and abs(look.x()) > 420 * s
+        if wander:
+            sig = ("wander", f.spread, f.tilt)
+        else:
+            sig = (round(clamp(look.x() / (90.0 * s), -1, 1), 3),
+                   round(clamp(look.y() / (60.0 * s), -1, 1), 3), near, f.spread, f.tilt)
+        need = sig != self._sig
+        if not need:
+            m = getattr(f, "_m", "default")
+            if near != f._near or m in ("love", "laugh"):
+                need = True
+            elif now >= f.blink_at or now < f.surprise_until or m == "surprise":
+                need = True
+            elif (0.55 if (now - f.last_attention > 60 and m == "default") else 0.0) != f.tired.target:
+                need = True
+            else:
+                springs = (f.lh, f.rh, f.tired, f.wide, f.morph, f.blush)
+                if not wander:
+                    springs += (f.ex, f.ey)       # 闲逛时视线弹簧一直在追移动的目标，由下面的低帧率负责
+                need = any(not sp.rest for sp in springs)
+        if not need and wander and now - self._last_wander >= 0.033:
+            need = True
+        if need:
+            self._sig = sig
+            if wander:
+                self._last_wander = now
+            self.update()
+        return need
+
+    def paintEvent(self, e):
+        p = painter(self)
+        c, look, near = self._inputs()
         self.face.paint(p, c.x(), c.y() - 4, self.scale, 1.0, look, near)
 
 
