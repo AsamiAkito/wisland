@@ -23,6 +23,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ..core.config import cfg
 from .anim import Spring, clamp, lerp, smooth
 from .compact import CompactView
+from .vsync import FrameClock
 from .glass import Backdrop, exclude_from_capture
 from .nav import NavBar
 from .shape import anchored_path, body_path, body_points, deform, drip_path, edge_corners, neck_path, poly_path
@@ -299,8 +300,9 @@ class Island(QtWidgets.QWidget):
         self.stack.setCurrentWidget(self.page_by_key[self._page_key])
 
         # ---- 计时器 ----
-        self.timer = QtCore.QTimer(self)
-        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        # 帧时钟对齐显示器 vblank（120Hz 屏每 2 次、180Hz 屏每 3 次刷新出一帧，节奏均匀）；不可用时自动退回 QTimer
+        self.timer = FrameClock(self, hwnd_getter=lambda: int(self.winId()),
+                                use_vsync=bool(cfg.get("island.vsync", True)))
         self.timer.setInterval(16)
         self.timer.timeout.connect(self._tick)
         self.poll = QtCore.QTimer(self, interval=25, timeout=self._poll_hover)
@@ -1443,6 +1445,7 @@ class Island(QtWidgets.QWidget):
         except Exception:  # noqa: BLE001
             pass
         self.backdrop.stop()
+        self.timer.shutdown()
         self._rhook.remove()
         cfg.save()
         super().closeEvent(e)
