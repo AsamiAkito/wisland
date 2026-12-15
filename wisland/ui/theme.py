@@ -6,7 +6,10 @@ from PySide6 import QtCore, QtGui
 
 UI_FAMILIES = ["HarmonyOS Sans", "MiSans", "Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI"]
 NUM_FAMILIES = ["HarmonyOS Sans", "Segoe UI Variable Display", "Segoe UI"]
-ICON_FAMILIES = ["Segoe Fluent Icons", "Segoe MDL2 Assets"]
+FLUENT_FAMILY = "Segoe Fluent Icons"      # Windows 11 才有
+MDL2_FAMILY = "Segoe MDL2 Assets"          # Windows 10 / 11 都有，码位与 Fluent 基本一致
+SYMBOL_FAMILY = "Segoe UI Symbol"
+ICON_FAMILIES = [FLUENT_FAMILY, MDL2_FAMILY]
 
 
 class G:
@@ -71,11 +74,45 @@ def ui_font(px: float, weight: QtGui.QFont.Weight = QtGui.QFont.Weight.Normal, n
     return f
 
 
+_icon_fonts_resolved = False
+_glyph_fonts: dict[tuple, QtGui.QFont] = {}
+
+
+def resolve_icon_fonts() -> None:
+    """按本机已安装的字体确定图标字体（需在 QApplication 创建后调用；重复调用无副作用）。
+
+    Windows 10 没有 Segoe Fluent Icons。字体列表里点名了不存在的字体、字形又不在列表其余字体里时，
+    Qt 会在所有系统字体里查找替代字形；字体缓存被挤出后每次绘制都要重查一遍，单个字形可达上百毫秒，
+    主线程整帧卡住。所以缺 Fluent 时只用 MDL2，并把 MDL2 没有的字形换成它有的字形。"""
+    global _icon_fonts_resolved
+    if _icon_fonts_resolved or QtGui.QGuiApplication.instance() is None:
+        return
+    _icon_fonts_resolved = True
+    if FLUENT_FAMILY in QtGui.QFontDatabase.families():
+        return
+    ICON_FAMILIES[:] = [MDL2_FAMILY]
+    G.EYE_OFF = ""            # MDL2 没有划线的眼睛，用"禁止"表示长关
+    _glyph_fonts.clear()
+
+
+def glyph_font(px: float, family: str | None = None) -> QtGui.QFont:
+    """图标 / 天气字形用的字体，按 (字号, 首选字体) 缓存。family 为 None 时用图标字体。"""
+    resolve_icon_fonts()
+    if family == FLUENT_FAMILY and ICON_FAMILIES[0] != FLUENT_FAMILY:
+        family = MDL2_FAMILY
+    key = (max(1, round(px)), family)
+    f = _glyph_fonts.get(key)
+    if f is None:
+        fams = list(ICON_FAMILIES) if family is None else [family, *ICON_FAMILIES, SYMBOL_FAMILY]
+        f = QtGui.QFont()
+        f.setFamilies(list(dict.fromkeys(fams)))
+        f.setPixelSize(key[0])
+        _glyph_fonts[key] = f
+    return QtGui.QFont(f)            # 返回副本：调用方改字体不会污染缓存
+
+
 def icon_font(px: float) -> QtGui.QFont:
-    f = QtGui.QFont()
-    f.setFamilies(ICON_FAMILIES)
-    f.setPixelSize(max(1, round(px)))
-    return f
+    return glyph_font(px)
 
 
 W = QtGui.QFont.Weight

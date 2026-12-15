@@ -275,6 +275,8 @@ class Island(QtWidgets.QWidget):
         self._bd_fade_t0 = 0.0
         self._shell_msg = 0
         self._dirty = QtCore.QRect()
+        self._shadow_key: tuple | None = None     # 稳定贴边时的形状标识；None = 正在变形，直接描边
+        self._shadow_cache: tuple | None = None   # ((dpr, 形状标识), 阴影图, 左上角)
 
         # ---- 展开内容 ----
         self.content = QtWidgets.QWidget(self)
@@ -405,6 +407,10 @@ class Island(QtWidgets.QWidget):
             self.show_page(page)
         if not self.expanded:
             self.expanded = True
+            # 清掉上一次展开留下的"不回落"状态：目标尺寸没变时它会把还很小的形状直接钉到最终尺寸，
+            # 结果除了启动后第一次，之后每次展开都没有过渡动画
+            self._floor_t.clear()
+            self._floor_on.clear()
             self.compact_a.to(0, 900, 1.0)
             self.poke.snap(0.0)                       # 展开时清掉按压形变
             w, h = self.target_size()
@@ -899,12 +905,17 @@ class Island(QtWidgets.QWidget):
         else:
             body_p = body_path(lbody, radii)
         path = body_p
+        shadow_key = None
         depth = h if self.edge in ("top", "bottom") else w
         if (self.mode == "anchored" and self.neck_edge == self.edge and gap_n < 1e-6
                 and self.neck_s.rest and abs(self.neck_s.x - 1) < 1e-6
                 and speed <= 30 and not playing_wave and not poking
                 and depth >= base_r + fillet):
             path = anchored_path(lbody, self.edge, fillet, base_r)
+            if not self.drips and self.sw.rest and self.sh.rest:
+                # 稳定贴边：除了贴边圆角的"呼吸"（±1px 内）外形状不变，阴影可复用缓存
+                shadow_key = (self.edge, round(base_r, 1),
+                              tuple(round(v * 4) for v in (lbody.x(), lbody.y(), lbody.width(), lbody.height())))
         elif neck is not None and not neck.isEmpty():
             path = path.united(neck)
         for d in self.drips:
@@ -918,6 +929,7 @@ class Island(QtWidgets.QWidget):
 
         old = self.path.boundingRect().toAlignedRect()
         self.path = path
+        self._shadow_key = shadow_key
         self.body = lbody
         new = path.boundingRect().toAlignedRect()
         dirty = old.united(new).adjusted(-16, -16, 16, 16)
@@ -1026,10 +1038,7 @@ class Island(QtWidgets.QWidget):
             p.fillPath(path, theme.accent)
             self._bd_prev = None
             return
-        # 1) 柔和阴影（几层半透明描边，廉价近似）
-        sp = path.translated(0, 1.5)
-        for wdt, a in ((14, 5), (8, 9), (4, 14)):
-            p.strokePath(sp, QtGui.QPen(QtGui.QColor(0, 0, 0, a), wdt))
+        self._paint_shadow(p, path)
         self._paint_glass(p, path)
         bb = self.body
         # 4) 轮廓：外侧极淡暗线 + 内侧高光边
@@ -1039,6 +1048,39 @@ class Island(QtWidgets.QWidget):
         rg.setColorAt(1, theme.rim_bottom())
         p.strokePath(path, QtGui.QPen(QtGui.QBrush(rg), 1.0))
         self._paint_rest(p, path, bb)
+
+    @staticmethod
+    def _stroke_shadow(p: QtGui.QPainter, path: QtGui.QPainterPath):
+        # 柔和阴影：几层半透明描边，廉价近似
+        sp = path.translated(0, 1.5)
+        for wdt, a in ((14, 5), (8, 9), (4, 14)):
+            p.strokePath(sp, QtGui.QPen(QtGui.QColor(0, 0, 0, a), wdt))
+
+    def _paint_shadow(self, p: QtGui.QPainter, path: QtGui.QPainterPath):
+        """1) 阴影。稳定贴边时缓存成图：收起态常驻动画、展开后静止时每帧只贴图，不再重新描三层粗边；
+        展开、拖动、按压等每帧变形的动画直接描边，不白建缓存。"""
+        key = self._shadow_key
+        if key is None:
+            self._stroke_shadow(p, path)
+            return
+        key = (self.devicePixelRatioF(), key)
+        cache = self._shadow_cache
+        if cache is None or cache[0] != key:
+            dpr = key[0]
+            r = path.boundingRect().adjusted(-9, -8, 9, 10)     # 描边半宽 7 + 下移 1.5 + 抗锯齿
+            # 按物理像素对齐：150% 缩放下逻辑整数坐标可能落在半个物理像素上，贴图时会被重采样变糊
+            dev = QtCore.QRectF(r.x() * dpr, r.y() * dpr, r.width() * dpr, r.height() * dpr).toAlignedRect()
+            tl = QtCore.QPointF(dev.x() / dpr, dev.y() / dpr)
+            pm = QtGui.QPixmap(dev.size())
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.GlobalColor.transparent)
+            q = QtGui.QPainter(pm)
+            q.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            q.translate(-tl)
+            self._stroke_shadow(q, path)
+            q.end()
+            cache = self._shadow_cache = (key, pm, tl)
+        p.drawPixmap(cache[2], cache[1])
 
     def _paint_glass(self, p: QtGui.QPainter, path: QtGui.QPainterPath, crossfade: bool = True):
         """毛玻璃底 + 色调 + 光泽（灵动岛本体与内容渐显面纱共用）。"""
