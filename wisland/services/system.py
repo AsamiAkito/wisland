@@ -394,7 +394,7 @@ class WindowService(QtCore.QObject):
             self._exe_cache[pid] = p
         return p
 
-    def list_windows(self) -> list[dict]:
+    def list_windows(self, icons: bool = True) -> list[dict]:
         hwnds: list[int] = []
 
         def cb(h, lp):
@@ -427,8 +427,8 @@ class WindowService(QtCore.QObject):
                     path = self._exe_for(pid) or path
                     exe = os.path.basename(path)
                 alive.add(h)
-                out.append({"hwnd": int(h), "title": title, "exe": exe, "pid": pid,
-                            "icon": self._icon(h, path),
+                out.append({"hwnd": int(h), "title": title, "exe": exe, "pid": pid, "path": path,
+                            "icon": self._icon(h, path) if icons else None,
                             "active": h == fg or h == fg_root})
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
