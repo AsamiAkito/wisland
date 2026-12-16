@@ -132,9 +132,6 @@ class FrameClock(QtCore.QObject):
             self._thread.start()
 
     # ---- QTimer 兼容接口 ----
-    def setTimerType(self, _t):
-        pass
-
     def interval(self) -> int:
         return self._interval
 
@@ -191,6 +188,8 @@ class FrameClock(QtCore.QObject):
         if not self._vsync:
             return
         self._vsync = False
+        self._stop = True                    # 让后台线程退出，不再和 QTimer 一起空转
+        self._run.set()
         self._timer.setInterval(self._interval)
         if self._active:
             self._timer.start()

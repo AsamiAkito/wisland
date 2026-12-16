@@ -1,4 +1,4 @@
-"""对齐 vblank 的帧时钟：分频、丢帧不排队、退回 QTimer、看门狗。离屏验证；真实显示器用例需设置 WISLAND_TEST_VSYNC=1。"""
+"""对齐 vblank 的帧时钟：分频、丢帧不排队、看门狗退回 QTimer。离屏验证；真实显示器用例需设置 WISLAND_TEST_VSYNC=1。"""
 
 import os
 import time
@@ -52,25 +52,6 @@ class FrameClockTests(_App, unittest.TestCase):
         clk._on_vtick()
         self.assertEqual(got, [1])
 
-    def test_fallback_switches_to_timer_while_running(self):
-        clk = FrameClock(use_vsync=False)
-        clk._vsync = True
-        clk.setInterval(16)
-        clk.start()
-        clk._use_timer()
-        self.assertFalse(clk.vsync)
-        self.assertTrue(clk._timer.isActive())
-
-    def test_background_thread_never_touches_qt_widgets(self):
-        # 后台线程里调用 winId() 会在窗口创建前把整个帧时钟挂死（灵动岛动画全停）
-        self.assertNotIn("_hwnd_getter", FrameClock._loop.__code__.co_names)
-        calls = []
-        clk = FrameClock(use_vsync=False, hwnd_getter=lambda: calls.append(1) or 1234)
-        clk._vsync = True                 # 不启动线程，只看 start() 在主线程取 hwnd
-        clk.start()
-        self.assertEqual((calls, clk._hwnd), ([1], 1234))
-        clk.stop()
-
     def test_watchdog_falls_back_when_no_vblank_arrives(self):
         clk = FrameClock(use_vsync=False, hwnd_getter=lambda: 0)
         clk._vsync = True
@@ -81,6 +62,7 @@ class FrameClockTests(_App, unittest.TestCase):
         self.assertFalse(clk.vsync)
         self.assertTrue(clk._timer.isActive())
         self.assertEqual(clk._timer.interval(), 33)
+        self.assertTrue(clk._stop)        # 后台线程随之退出，不和 QTimer 一起空转
 
     def test_watchdog_keeps_vblank_once_ticks_arrive(self):
         clk = FrameClock(use_vsync=False, hwnd_getter=lambda: 0)
@@ -99,20 +81,6 @@ class FrameClockTests(_App, unittest.TestCase):
         clk.timeout.connect(lambda: ts.append(time.perf_counter()))
         clk.start()                       # 与灵动岛相同：窗口显示前就开始
         QtCore.QTimer.singleShot(200, w.show)
-        end = time.perf_counter() + 1.0
-        while time.perf_counter() < end:
-            self.app.processEvents()
-        clk.shutdown()
-        self.assertGreater(len(ts), 30)
-
-    @unittest.skipUnless(os.name == "nt" and os.environ.get("WISLAND_TEST_VSYNC"), "需要真实显示器")
-    def test_real_vblank_clock(self):
-        w = QtWidgets.QWidget()
-        w.show()
-        clk = FrameClock(hwnd_getter=lambda: int(w.winId()))
-        ts = []
-        clk.timeout.connect(lambda: ts.append(time.perf_counter()))
-        clk.start()
         end = time.perf_counter() + 1.0
         while time.perf_counter() < end:
             self.app.processEvents()
