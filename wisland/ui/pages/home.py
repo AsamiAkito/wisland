@@ -6,6 +6,7 @@ import os
 import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
+from shiboken6 import isValid
 
 from ...core.bg import launch
 from ...core.config import cfg, expand
@@ -343,6 +344,18 @@ def resolve_appx(spec: str, cb):
     run_bg(q, on_done=done)
 
 
+_menu_icons: dict[str, QtGui.QIcon | None] = {}
+
+
+def _menu_icon(path: str) -> QtGui.QIcon | None:
+    """菜单用的程序图标（按路径缓存，第二次打开菜单不再取图标）。"""
+    key = path.lower()
+    if key not in _menu_icons:
+        pm = file_icon(path, 32)
+        _menu_icons[key] = QtGui.QIcon(pm) if pm is not None else None
+    return _menu_icons[key]
+
+
 class LaunchIcon(Hoverable):
     def __init__(self, item: dict, opener=None, parent=None):
         super().__init__(parent)
@@ -392,6 +405,30 @@ class LaunchIcon(Hoverable):
             p.setFont(ui_font(15, W.Bold))
             p.setPen(theme.text(0.8))
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, (self.item.get("name") or "?")[:1])
+
+
+class AddLaunchButton(Hoverable):
+    """启动器末尾的「＋」：点开选择要添加的应用。"""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(44, 44)
+        self.setToolTip("添加应用（运行中的程序 / 开始菜单 / 浏览文件）")
+
+    def paintEvent(self, e):
+        p = painter(self)
+        r = QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        s = self.press_scale() * (1 + 0.06 * self._hover.x)
+        p.translate(r.center())
+        p.scale(s, s)
+        p.translate(-r.center())
+        c = theme.hover()
+        c.setAlphaF(c.alphaF() * (0.5 + 0.5 * self._hover.x))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(c)
+        p.drawRoundedRect(r.adjusted(5, 5, -5, -5), 10, 10)
+        p.setFont(icon_font(14))
+        p.setPen(theme.text(0.6 + 0.3 * self._hover.x))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, G.ADD)
 
 
 class PetWidget(QtWidgets.QWidget):
@@ -497,9 +534,169 @@ class HomePage(Page):
             it = self.launch_row.takeAt(0)
             if it.widget():
                 it.widget().deleteLater()
-        for item in cfg.get("launcher") or []:
-            self.launch_row.addWidget(LaunchIcon(item, self._open))
+        for i, item in enumerate(cfg.get("launcher") or []):
+            icon = LaunchIcon(item, self._open)
+            icon.right_clicked.connect(lambda i=i, item=item: self._icon_menu(i, item))
+            self.launch_row.addWidget(icon)
+        add = AddLaunchButton()
+        add.clicked.connect(self._add_menu)
+        self.launch_row.addWidget(add)
         self.launch_row.addStretch(1)
+
+    # ---------- 添加 / 移除启动器应用 ----------
+    def _popup(self, m):
+        if self.island:
+            self.island.locks.add("menu")
+            m.aboutToHide.connect(lambda: self.island.locks.discard("menu"))
+        m.popup(QtGui.QCursor.pos())
+
+    def _icon_menu(self, index: int, item: dict):
+        from .system import styled_menu
+        m = styled_menu(self)
+        name = item.get("name") or os.path.basename(item.get("path", ""))
+        m.addAction(f"从启动器移除 {name}").triggered.connect(lambda: self._remove_app(index))
+        self._popup(m)
+
+    def _remove_app(self, index: int):
+        from ...services.appfinder import remove_at
+        cfg.set("launcher", remove_at(cfg.get("launcher"), index))
+        self.build_launcher()
+
+    _apps_cache: tuple[float, list] | None = None     # 开始菜单扫描结果（时间戳, 列表）
+    _scan_cbs: list | None = None                     # 正在进行的扫描：等结果的回调 [(ok, err)]
+
+    def _scan_apps(self, ok, err=None):
+        """后台扫描开始菜单；同一时刻只扫一次，多个请求共用结果。"""
+        from ...core.bg import run_bg
+        from ...services.appfinder import start_menu_apps
+        if HomePage._scan_cbs is not None:
+            HomePage._scan_cbs.append((ok, err))
+            return
+        HomePage._scan_cbs = [(ok, err)]
+
+        def finish(apps, e=None):
+            cbs, HomePage._scan_cbs = HomePage._scan_cbs or [], None
+            if e is None:
+                HomePage._apps_cache = (time.monotonic(), apps)
+            for ok_, err_ in cbs:
+                if e is None:
+                    ok_(apps)
+                elif err_:
+                    err_(e)
+        run_bg(start_menu_apps, on_done=finish, on_error=lambda e: finish([], e))
+
+    def _add_menu(self):
+        """菜单立刻弹出（运行中的程序现取）；开始菜单那一大串在后台读、在菜单外建好，
+        全部就绪后才整体换进去——不往已经打开的子菜单里一点点塞，否则它只会停在第一屏的尺寸。"""
+        m, placeholder = self._show_add_menu()
+        cache = HomePage._apps_cache
+        if cache is not None and time.monotonic() - cache[0] < 300:
+            self._attach_apps(m, placeholder, cache[1])
+            return
+
+        def done(apps):
+            if isValid(m):
+                self._attach_apps(m, placeholder, apps)
+
+        def fail(e):
+            if isValid(m):
+                placeholder.setText(self.APPS_TITLE + " · 读取失败")
+        self._scan_apps(done, fail)
+
+    APPS_TITLE = "开始菜单里的应用"
+
+    def _show_add_menu(self):
+        from ...services.appfinder import norm, running_apps
+        from .system import styled_menu
+
+        m = styled_menu(self)
+        m.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        try:
+            running = running_apps(self.ctx.windows)
+        except Exception:  # noqa: BLE001
+            running = []
+        taken = {norm(i.get("path", "")) for i in cfg.get("launcher") or []}
+        running = [a for a in running if norm(a["path"]) not in taken]
+        sub_run = styled_menu(m)
+        sub_run.setTitle("运行中的程序")
+        if not running:
+            sub_run.addAction("没有可添加的窗口程序").setEnabled(False)
+        for a in running:
+            act = sub_run.addAction(f"{a['name']}    {a['title'][:26]}" if a.get("title") else a["name"])
+            ic = _menu_icon(a["path"])
+            if ic is not None:
+                act.setIcon(ic)
+            act.triggered.connect(lambda _=False, a=a: self._add_app(a))
+        m.addMenu(sub_run)
+        placeholder = m.addAction(self.APPS_TITLE + " · 加载中…")
+        placeholder.setEnabled(False)
+        m.addSeparator()
+        m.addAction("浏览文件…").triggered.connect(self._browse_app)
+        self._popup(m)
+        return m, placeholder
+
+    def _attach_apps(self, m, placeholder, apps):
+        """在菜单外把子菜单（含图标）完整建好，再换掉「加载中…」那一行。"""
+        from ...services.appfinder import norm
+        from .system import styled_menu
+        taken = {norm(i.get("path", "")) for i in cfg.get("launcher") or []}
+        apps = [a for a in apps if norm(a["path"]) not in taken]
+        if not apps:
+            placeholder.setText(self.APPS_TITLE + " · 没有找到可添加的应用")
+            return
+        sub = styled_menu(m)
+        sub.setTitle(self.APPS_TITLE)
+        sub.setStyleSheet(sub.styleSheet() + "QMenu{menu-scrollable:1}")
+        todo = []
+        for a in apps:
+            act = sub.addAction(a["name"])
+            act.triggered.connect(lambda _=False, a=a: self._add_app(a))
+            todo.append((act, a["path"]))
+
+        def step():
+            if not isValid(m):
+                return
+            t0 = time.perf_counter()
+            while todo and time.perf_counter() - t0 < 0.012:      # 每拍最多 12ms，界面不卡
+                act, path = todo.pop(0)
+                ic = _menu_icon(path)
+                if ic is not None:
+                    act.setIcon(ic)
+            if todo:
+                QtCore.QTimer.singleShot(0, step)
+                return
+            m.insertMenu(placeholder, sub)
+            m.removeAction(placeholder)
+        step()
+
+    def _browse_app(self):
+        from ...services.appfinder import resolve_lnk
+        isl = self.island
+        if isl:
+            isl.locks.add("dialog")
+        try:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(
+                None, "选择要添加的程序", os.environ.get("ProgramFiles", "C:/"),
+                "程序或快捷方式 (*.exe *.bat *.cmd *.lnk);;所有文件 (*)")
+        finally:
+            if isl:
+                isl.locks.discard("dialog")
+        if not path:
+            return
+        name = os.path.splitext(os.path.basename(path))[0]
+        target = resolve_lnk(path).replace("\\", "/")
+        self._add_app({"name": name, "path": target})
+
+    def _add_app(self, app: dict):
+        from ...services.appfinder import add_item
+        items, added = add_item(cfg.get("launcher"), app)
+        name = app.get("name") or os.path.basename(app["path"])
+        if added:
+            cfg.set("launcher", items)
+            self.build_launcher()
+        if self.island:
+            self.island.activity({"glyph": G.CHECK if added else G.APPS,
+                                  "title": f"已添加 {name}" if added else f"{name} 已在启动器里"}, 1.8)
 
     def _open(self, path, exe=None, args=None):
         res = self.ctx.windows.open_or_focus(path, exe, args)
