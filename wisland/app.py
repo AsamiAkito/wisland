@@ -419,6 +419,8 @@ def main():
         a.triggered.connect(island.set_edge_strip)
         a = menu.addAction(("✓  " if island.passthrough() else "    ") + "可穿透")
         a.triggered.connect(lambda: island.set_passthrough(not island.passthrough()))
+        a = menu.addAction(("✓  " if island.glass() else "    ") + "毛玻璃背景")
+        a.triggered.connect(lambda: island.set_glass(not island.glass()))
         a = menu.addAction(("✓  " if island.capture_visible() else "    ") + "参与截图")
         a.triggered.connect(lambda: island.set_capture_visible(not island.capture_visible()))
         a = menu.addAction(("✓  " if autostart_enabled() else "    ") + "开机自启")

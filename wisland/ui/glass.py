@@ -134,6 +134,16 @@ class Backdrop(QtCore.QObject):
         self._stop = True
         self._wake.set()
 
+    def active(self) -> bool:
+        return self._want is not None
+
+    def pause(self):
+        """停止截图（关闭毛玻璃时）：清掉采样区域，线程回到"等待首个请求"，不再按间隔重复截取。"""
+        with self._lock:
+            self._want = None
+        self._sig = None
+        self.state = (None, QtCore.QRect(), self.state[2])
+
     def request(self, screen: QtGui.QScreen, grect: QtCore.QRect, interval: float, urgent: bool = False):
         """grect：需要覆盖的全局逻辑区域；interval：期望的刷新间隔（秒）。"""
         sg = screen.geometry()

@@ -36,6 +36,8 @@ DEFAULTS: dict = {
         "edge_strip": False,        # 收起时仅显示沿吸附边的 4 像素细条
         "auto_cycle_s": 30,         # 时间天气与小形象自动轮换的间隔（秒），0 = 不轮换
         "passthrough": False,       # 可穿透：鼠标穿过灵动岛，只响应右键（不影响展开 / 收起）
+        "vsync": True,              # 动画帧对齐显示器刷新（节奏均匀）；False = 用普通 16ms 定时器
+        "glass": True,              # 毛玻璃背景：False = 不截取身后画面，用主题的纯色底（更省，颜色不随背景变）
     },
     "hotkeys": {
         "toggle": "Ctrl+Alt+I",

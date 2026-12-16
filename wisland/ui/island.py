@@ -23,6 +23,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ..core.config import cfg
 from .anim import Spring, clamp, lerp, smooth
 from .compact import CompactView
+from .vsync import FrameClock
 from .glass import Backdrop, exclude_from_capture
 from .nav import NavBar
 from .shape import anchored_path, body_path, body_points, deform, drip_path, edge_corners, neck_path, poly_path
@@ -299,8 +300,9 @@ class Island(QtWidgets.QWidget):
         self.stack.setCurrentWidget(self.page_by_key[self._page_key])
 
         # ---- 计时器 ----
-        self.timer = QtCore.QTimer(self)
-        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        # 帧时钟对齐显示器 vblank（120Hz 屏每 2 次、180Hz 屏每 3 次刷新出一帧，节奏均匀）；不可用时自动退回 QTimer
+        self.timer = FrameClock(self, hwnd_getter=lambda: int(self.winId()),
+                                use_vsync=bool(cfg.get("island.vsync", True)))
         self.timer.setInterval(16)
         self.timer.timeout.connect(self._tick)
         self.poll = QtCore.QTimer(self, interval=25, timeout=self._poll_hover)
@@ -939,7 +941,10 @@ class Island(QtWidgets.QWidget):
                     self.content.setMask(QtGui.QRegion(want))
 
         # ---- 毛玻璃采样（后台线程）：覆盖当前形状 + 目标形状，一次截图够整段展开动画用 ----
-        self._request_backdrop()
+        if self.glass():
+            self._request_backdrop()
+        elif self.backdrop.active():
+            self.backdrop.pause()           # 例如改了 config.json 后重新加载配置
         self.update(dirty)
 
     def _content_rect(self, tw, th, lbody: QtCore.QRectF | None = None) -> QtCore.QRect:
@@ -1005,6 +1010,8 @@ class Island(QtWidgets.QWidget):
         self.backdrop.request(self.scr, g, interval, urgent=not self.backdrop.covers(need))
 
     def _on_backdrop(self, changed: bool):
+        if not self.glass():
+            return                                  # 关闭后才送达的截图：丢弃
         theme.feed_luminance(self.backdrop.luminance)
         if not changed:
             return
@@ -1044,6 +1051,14 @@ class Island(QtWidgets.QWidget):
         """毛玻璃底 + 色调 + 光泽（灵动岛本体与内容渐显面纱共用）。"""
         base_opacity = p.opacity()
         # 2) 毛玻璃底（新截图与上一张交叉淡入，避免跳变）
+        if not self.glass():
+            # 不用毛玻璃：主题纯色底，不读截图、不做交叉淡入，颜色固定
+            p.fillPath(path, theme.base())
+            if crossfade:
+                self._bd_prev = None
+                self._bd_shown = None
+            p.fillPath(path, theme.tint_brush(self.body))
+            return
         state = self.backdrop.state
         br = self.backdrop.brush_for(state, self._win_origin)
         fade = (time.perf_counter() - self._bd_fade_t0) / 0.25 if self._bd_prev is not None else 1.0
@@ -1259,6 +1274,20 @@ class Island(QtWidgets.QWidget):
         else:
             self._rhook.remove()
 
+    def glass(self) -> bool:
+        return bool(cfg.get("island.glass", True))
+
+    def set_glass(self, on: bool):
+        cfg.set("island.glass", bool(on))
+        self._bd_prev = None
+        self._bd_shown = None
+        if on:
+            self._request_backdrop()
+        else:
+            self.backdrop.pause()
+        self._kick()
+        self.update()
+
     def capture_visible(self) -> bool:
         return not bool(cfg.get("island.exclude_from_capture", False))
 
@@ -1416,6 +1445,7 @@ class Island(QtWidgets.QWidget):
         except Exception:  # noqa: BLE001
             pass
         self.backdrop.stop()
+        self.timer.shutdown()
         self._rhook.remove()
         cfg.save()
         super().closeEvent(e)
