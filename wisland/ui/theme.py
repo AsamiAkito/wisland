@@ -2,6 +2,8 @@
 """主题：浅色 / 深色毛玻璃配色、字体、图标码位。auto 模式按身后画面亮度自动切换。"""
 from __future__ import annotations
 
+from functools import lru_cache
+
 from PySide6 import QtCore, QtGui
 
 UI_FAMILIES = ["HarmonyOS Sans", "MiSans", "Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI"]
@@ -29,6 +31,7 @@ class G:
     MUTE = "\uE74F"
     WIFI = "\uE701"
     BT = "\uE702"
+    KEYBOARD = "\uE765"
     GLOBE = "\uE774"
     SNIP = "\uE924"
     PLAY = "\uE768"
@@ -60,9 +63,14 @@ class G:
     EYE_OFF = "\uED1A"
     SEARCH = "\uE721"
     LIVE = "\uE720"   # 麦克风
+    RECORD = "\uE7C8"
+    STOP = "\uE71A"
+    FOLDER = "\uE8B7"
 
 
+@lru_cache(maxsize=64)
 def ui_font(px: float, weight: QtGui.QFont.Weight = QtGui.QFont.Weight.Normal, num: bool = False) -> QtGui.QFont:
+    """字体按 (字号, 字重, 数字族) 缓存复用：绘制每帧都新建 QFont + setFamilies 查字体库很贵。"""
     f = QtGui.QFont()
     f.setFamilies(NUM_FAMILIES + UI_FAMILIES if num else UI_FAMILIES)
     f.setPixelSize(max(1, round(px)))
@@ -71,6 +79,7 @@ def ui_font(px: float, weight: QtGui.QFont.Weight = QtGui.QFont.Weight.Normal, n
     return f
 
 
+@lru_cache(maxsize=32)
 def icon_font(px: float) -> QtGui.QFont:
     f = QtGui.QFont()
     f.setFamilies(ICON_FAMILIES)

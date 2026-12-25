@@ -34,7 +34,7 @@ def _decode(data: bytes) -> str:
 
 
 # ======================================================================
-# 无线电
+# 无线电（Wi-Fi / 蓝牙）
 # ======================================================================
 try:
     from winrt.windows.devices.radios import Radio as _Radio, RadioAccessStatus as _RAS, \
@@ -46,26 +46,76 @@ try:
     from winrt.windows.devices.bluetooth import BluetoothAdapter as _BtAdapter
 except Exception:  # noqa: BLE001
     _BtAdapter = None
+try:
+    import winrt.windows.foundation as _WFnd
+    from winrt.windows.devices import wifi as _WF
+    from winrt.windows.security.credentials import PasswordCredential as _PasswordCredential
+    from winrt.windows.networking.connectivity import NetworkInformation as _NetInfo
+    from winrt.windows.devices.bluetooth import BluetoothDevice as _BtDevice, BluetoothLEDevice as _BtLEDevice
+    from winrt.windows.devices.enumeration import DeviceInformation as _DevInfo
+except Exception:  # noqa: BLE001
+    traceback.print_exc()
+    _WF = _PasswordCredential = _NetInfo = _BtDevice = _BtLEDevice = _DevInfo = _WFnd = None
+
+
+def _unbox(v):
+    """把 winrt 设备属性（IPropertyValue）解成 Python 值。"""
+    if v is None:
+        return None
+    try:
+        ipv = v.as_(_WFnd.IPropertyValue)
+    except Exception:  # noqa: BLE001
+        return v
+    for g in ("get_boolean", "get_int32", "get_uint32", "get_string"):
+        try:
+            return getattr(ipv, g)()
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def _wifi_auth_label(auth: int, enc: int) -> str:
+    """NetworkAuthenticationType / NetworkEncryptionType → 简短文字。"""
+    if auth in (0, 2):
+        return "开放"
+    if auth == 12:
+        return "OWE"
+    if auth == 3:
+        return "WEP"
+    if auth in (4, 5, 6):
+        return "WPA"
+    if auth in (7, 8):
+        return "WPA2"
+    if auth in (10, 11, 13):
+        return "WPA3"
+    return "WEP" if enc == 2 else ("WPA2" if enc else "开放")
+
+
+WIFI_STATUS_TEXT = {0: "连接失败", 1: "", 2: "已取消", 3: "密码错误", 4: "网络不可用", 5: "连接超时",
+                    6: "不支持的加密方式"}
 
 
 class RadioService(QtCore.QObject):
     """changed(dict): {wifi_on, wifi_ssid, wifi_signal(int % 或 None), bt_on,
-    wifi_available, bt_available}"""
+    wifi_available, bt_available, bt_connected([已连接设备名])}"""
 
     changed = QtCore.Signal(dict)
-    # 只读开关状态（Radio API，开销很小）；控制页打开时会立即刷新一次
-    POLL_S = 30.0
+    # 开关状态 + 当前 WiFi / 已连接蓝牙设备；一次轮询几十毫秒，5 秒一刷，连上设备能及时弹提示
+    POLL_S = 5.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
         ui(lambda: None)
-        self.state: dict = {"wifi_on": False, "wifi_ssid": "", "wifi_signal": None,
-                            "bt_on": False, "wifi_available": False, "bt_available": False}
+        self.state: dict = {"wifi_on": False, "wifi_ssid": "", "wifi_signal": None, "bt_on": False,
+                            "wifi_available": False, "bt_available": False, "bt_connected": []}
+        self.wifi_cache: list[dict] = []      # 最近一次扫描到的 WiFi（打开面板秒开）
+        self.bt_cache: list[dict] = []        # 最近一次枚举到的蓝牙设备（含连接状态）
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._wake: asyncio.Event | None = None
         self._access = None
+        self._wifi_ad = None
         self._last_emit = None
 
     def start(self):
@@ -136,6 +186,21 @@ class RadioService(QtCore.QObject):
                 pass
         return radios
 
+    # ---------------- 状态来源 ----------------
+    @staticmethod
+    def _wifi_current() -> tuple[str, int | None]:
+        """当前连着的 WLAN：(ssid, 信号%)；没连 WLAN（或联网走 Clash 虚拟网卡）返回 ("", None)。"""
+        if _NetInfo is None:
+            return "", None
+        try:
+            p = _NetInfo.get_internet_connection_profile()
+            if p is not None and p.is_wlan_connection_profile:
+                bars = int(p.get_signal_bars() or 0)
+                return (p.profile_name or "", min(100, bars * 20) if bars else None)
+        except Exception:  # noqa: BLE001
+            pass
+        return "", None
+
     async def _poll(self):
         st = dict(self.state)
         st.update(wifi_on=False, bt_on=False, wifi_available=False, bt_available=False)
@@ -152,7 +217,16 @@ class RadioService(QtCore.QObject):
         except Exception:  # noqa: BLE001
             traceback.print_exc()
         # 不再调用 netsh wlan 读取 Wi-Fi 名称：Windows 11 24H2 起它算作「访问位置」，
-        # 每次轮询任务栏都会闪位置图标。
+        # 每次轮询任务栏都会闪位置图标。改走 NetworkInformation 的联网 profile（不触碰定位）。
+        ssid, sig = self._wifi_current() if st["wifi_on"] else ("", None)
+        st["wifi_ssid"], st["wifi_signal"] = ssid, sig
+        conn: list[str] = []
+        if st["bt_on"] and _DevInfo is not None:
+            try:
+                conn = [d["name"] for d in await self._bt_list() if d.get("connected")]
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+        st["bt_connected"] = conn
         self.state = st
         if st != self._last_emit:
             self._last_emit = dict(st)
@@ -185,6 +259,199 @@ class RadioService(QtCore.QObject):
     def set_bluetooth(self, on: bool):
         if _Radio is not None:
             self._set(int(_RK.BLUETOOTH), bool(on))
+
+    # ---------------- 事件循环桥（供 run_bg 工作线程同步调用） ----------------
+    def _call(self, coro, timeout: float = 20.0):
+        loop = self._loop
+        if loop is None:
+            try:
+                coro.close()
+            except Exception:  # noqa: BLE001
+                pass
+            return None
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            return None
+        try:
+            return fut.result(timeout)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            return None
+
+    # ---------------- WiFi：扫描 / 连接 / 断开 ----------------
+    async def _wifi_adapter(self):
+        if _WF is None:
+            return None
+        if self._wifi_ad is None:
+            try:
+                await _WF.WiFiAdapter.request_access_async()
+                ads = await _WF.WiFiAdapter.find_all_adapters_async()
+                self._wifi_ad = ads[0] if ads else None
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+                self._wifi_ad = None
+        return self._wifi_ad
+
+    async def _wifi_scan(self) -> list[dict]:
+        ad = await self._wifi_adapter()
+        if ad is None:
+            return []
+        try:
+            await ad.scan_async()
+        except Exception:  # noqa: BLE001
+            pass
+        cur, _ = self._wifi_current()
+        best: dict = {}
+        try:
+            for n in ad.network_report.available_networks:
+                name = n.ssid or ""
+                if not name:
+                    continue
+                old = best.get(name)
+                if old is None or n.network_rssi_in_decibel_milliwatts > old.network_rssi_in_decibel_milliwatts:
+                    best[name] = n
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+        out: list[dict] = []
+        for name, n in best.items():
+            label, secure = "开放", False
+            try:
+                ss = n.security_settings
+                auth, enc = int(ss.network_authentication_type), int(ss.network_encryption_type)
+                label = _wifi_auth_label(auth, enc)
+                secure = not (auth in (0, 2, 12) or enc == 0)
+            except Exception:  # noqa: BLE001
+                pass
+            rssi = float(n.network_rssi_in_decibel_milliwatts)
+            out.append({"ssid": name, "rssi": rssi, "signal": int(max(0, min(100, (rssi + 100) * 2))),
+                        "security": label, "secure": secure, "connected": name == cur})
+        out.sort(key=lambda d: (not d["connected"], -d["rssi"]))
+        self.wifi_cache = out
+        return out
+
+    async def _wifi_connect(self, ssid: str, password: str | None) -> dict:
+        ad = await self._wifi_adapter()
+        if ad is None:
+            return {"ok": False, "err": "未找到无线网卡"}
+
+        def pick():
+            best = None
+            for n in ad.network_report.available_networks:
+                if (n.ssid or "") == ssid and (
+                        best is None or n.network_rssi_in_decibel_milliwatts > best.network_rssi_in_decibel_milliwatts):
+                    best = n
+            return best
+
+        net = pick()
+        if net is None:
+            try:
+                await ad.scan_async()
+            except Exception:  # noqa: BLE001
+                pass
+            net = pick()
+        if net is None:
+            return {"ok": False, "err": "扫描不到这个网络"}
+        try:
+            if password:
+                cred = _PasswordCredential("wifi", ssid, password)
+                try:
+                    res = await ad.connect_async(net, _WF.WiFiReconnectionKind.AUTOMATIC, cred)
+                except TypeError:           # 旧投影只认 connect_with_password_credential_async
+                    res = await ad.connect_with_password_credential_async(
+                        net, _WF.WiFiReconnectionKind.AUTOMATIC, cred)
+            else:
+                res = await ad.connect_async(net, _WF.WiFiReconnectionKind.AUTOMATIC)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "err": repr(e)}
+        status = int(res.connection_status) if res is not None else -1
+        if status != 1:
+            return {"ok": False, "err": WIFI_STATUS_TEXT.get(status, f"连接失败（{status}）")}
+        deadline = time.time() + 6.0               # 等系统把联网 profile 切到新 SSID
+        while time.time() < deadline:
+            if self._wifi_current()[0] == ssid:
+                break
+            await asyncio.sleep(0.25)
+        self.wifi_cache = [dict(d, connected=(d["ssid"] == ssid)) for d in self.wifi_cache]
+        return {"ok": True, "err": ""}
+
+    async def _wifi_disconnect(self):
+        ad = await self._wifi_adapter()
+        if ad is not None:
+            try:
+                ad.disconnect()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+
+    # ---------------- 蓝牙：已配对设备列表 ----------------
+    @staticmethod
+    def _bt_entry(d) -> dict:
+        addr = (_unbox(d.properties.lookup("System.Devices.Aep.DeviceAddress")) or "").upper()
+        conn = bool(_unbox(d.properties.lookup("System.Devices.Aep.IsConnected")))
+        return {"id": d.id, "name": d.name or addr or "未知设备", "addr": addr, "connected": conn,
+                "kind": "classic"}
+
+    async def _bt_list(self) -> list[dict]:
+        if _DevInfo is None:
+            return []
+        props = ["System.Devices.Aep.IsConnected", "System.Devices.Aep.DeviceAddress"]
+        out: dict[str, dict] = {}
+        try:
+            for d in await _DevInfo.find_all_async(_BtDevice.get_device_selector(), props):
+                out[d.id] = self._bt_entry(d)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+        try:
+            for d in await _DevInfo.find_all_async(_BtLEDevice.get_device_selector(), props):
+                e = self._bt_entry(d)
+                e["kind"] = "ble"
+                same = next((x for x in out.values() if x["name"] == e["name"]), None)
+                if same is not None:               # 双模设备（手机等）只留经典条目
+                    same["connected"] = same["connected"] or e["connected"]
+                elif not any(x["addr"] == e["addr"] for x in out.values()):
+                    out[d.id] = e
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+        devs = sorted(out.values(), key=lambda x: (not x["connected"], (x["name"] or "").lower()))
+        self.bt_cache = devs
+        return devs
+
+    # ---------------- 对外同步接口（在 run_bg 工作线程里调用） ----------------
+    def wifi_scan(self) -> list[dict]:
+        return self._call(self._wifi_scan(), 25) or list(self.wifi_cache)
+
+    def wifi_connect(self, ssid: str, password: str | None = None) -> dict:
+        r = self._call(self._wifi_connect(ssid, password), 30)
+        self.refresh()
+        return r or {"ok": False, "err": "无线网服务未就绪"}
+
+    def wifi_disconnect(self) -> dict:
+        self._call(self._wifi_disconnect(), 10)
+        self.refresh()
+        return {"ok": True, "err": ""}
+
+    def bt_scan(self) -> list[dict]:
+        return self._call(self._bt_list(), 10) or list(self.bt_cache)
+
+    def bt_connect(self, addr: str) -> dict:
+        """连接已配对蓝牙设备：走管理员助手（BluetoothSetServiceState 需要管理员权限）。"""
+        from .honor_perf import bridge_call, ensure_helper
+        r = bridge_call("bt_connect", timeout=24.0, addr=str(addr))
+        if r is None:
+            ensure_helper()
+            r = bridge_call("bt_connect", timeout=28.0, addr=str(addr))
+        self.refresh()
+        if r is None:
+            return {"ok": False, "err": "蓝牙服务未响应，请稍后重试"}
+        data = r.get("data") or {}
+        return {"ok": bool(r.get("ok")), "err": str(r.get("err") or data.get("err") or "").strip()}
+
+    def bt_disconnect(self, addr: str) -> dict:
+        """断开蓝牙连接（保留配对），用无线电句柄发 IOCTL，普通权限即可。"""
+        from . import bluetooth as _bt
+        rc = _bt.disconnect(addr)
+        self.refresh()
+        return {"ok": rc == 0, "err": "" if rc == 0 else f"断开失败（错误码 {rc}）"}
 
 
 # ======================================================================

@@ -21,6 +21,14 @@ H_ACT = 40
 H_SUB = 60          # 实时字幕：上日语、下中文两行
 SUB_HOLD_S = 7.0    # 最后一句字幕之后保留多久再回到原来的视图
 W_TEXT = 640        # 显示歌词 / 实时字幕时的胶囊宽度（约为普通收起态的 3 倍）
+REC_RED = QtGui.QColor("#ff453a")
+
+
+def _rec_fmt(sec: float) -> str:
+    """录屏计时：MM:SS，超过 1 小时显示 H:MM:SS。"""
+    sec = max(0, int(sec or 0))
+    h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
 class PetFace:
@@ -310,6 +318,11 @@ class CompactView:
         # 收起态音乐视图右侧的播放 / 暂停键（灵动岛坐标，绘制时更新）
         self.play_rect: QtCore.QRectF | None = None
         self.play_hover = 0.0
+        # 录屏进行时：收起态常驻「红点 + 计时 + 暂停 / 停止」胶囊
+        self.rec: dict | None = None          # {"state": "recording" | "paused", "elapsed": 秒}
+        self.rec_pause_rect: QtCore.QRectF | None = None
+        self.rec_stop_rect: QtCore.QRectF | None = None
+        self.rec_hover = ""
 
     # --- 数据 ---
     def set_media(self, m: dict):
@@ -375,6 +388,16 @@ class CompactView:
         if v in self.views:
             self.view = v
 
+    def set_recording(self, state: str | None, elapsed: float = 0.0):
+        """state = "recording" / "paused" / None（结束录制）。"""
+        if not state:
+            if self.rec is not None:
+                self.rec = None
+                self.rec_hover = ""
+                self.rec_pause_rect = self.rec_stop_rect = None
+        else:
+            self.rec = {"state": state, "elapsed": float(elapsed or 0.0)}
+
     def cycle_view(self, d: int):
         i = self.views.index(self.view) if self.view in self.views else 0
         self.view = self.views[(i + (1 if d < 0 else -1)) % len(self.views)]
@@ -386,7 +409,9 @@ class CompactView:
 
     def mode(self) -> str:
         now = time.monotonic()
-        if self.activity and now < self.activity["until"]:
+        if self.rec:
+            m = "record"              # 录屏进行时一直显示录屏胶囊（暂停 / 继续也不消失）
+        elif self.activity and now < self.activity["until"]:
             m = "activity"
         elif self.sub_active():
             m = "subtitle"            # 有人在说话时字幕优先；安静几秒后回到原视图（音乐 / 时间 / 小形象）
@@ -401,7 +426,7 @@ class CompactView:
 
     def busy(self) -> bool:
         """是否需要持续动画帧。"""
-        return self.mode() in ("media", "activity", "pet", "subtitle") or time.monotonic() - self._view_t < 1.4
+        return self.mode() in ("media", "activity", "pet", "subtitle", "record") or time.monotonic() - self._view_t < 1.4
 
     # --- 尺寸 ---
     def size_hint(self) -> tuple[float, float]:
@@ -415,6 +440,15 @@ class CompactView:
             fm = QtGui.QFontMetrics(ui_font(13, W.DemiBold))
             w = 70 + fm.horizontalAdvance(a.get("title", "")) + QtGui.QFontMetrics(ui_font(12)).horizontalAdvance(a.get("sub", ""))
             return clamp(w + 24, 220, 460), H_ACT
+        if m == "record":
+            rec = self.rec or {}
+            paused = rec.get("state") == "paused"
+            txt = _rec_fmt(float(rec.get("elapsed") or 0.0))
+            tw = QtGui.QFontMetrics(ui_font(13.5, W.DemiBold, num=True)).horizontalAdvance(txt)
+            w = 12 + 18 + tw + 10 + 26 + 2 + 26 + 5
+            if paused:
+                w += QtGui.QFontMetrics(ui_font(11, W.Medium)).horizontalAdvance("已暂停") + 8
+            return w, H_MEDIA
         if m == "subtitle":
             return W_TEXT + nb * 12, H_SUB                        # 固定宽度：说话时不会一直伸缩
         if m == "media":
@@ -438,7 +472,9 @@ class CompactView:
         p.setClipRect(r.adjusted(6, 0, -6, 0), Qt.ClipOperation.IntersectClip)
         if m != "media":
             self.play_rect = None
-        if m == "activity":
+        if m == "record":
+            self._paint_record(p, r, a)
+        elif m == "activity":
             self._paint_activity(p, r, a)
         elif m == "subtitle":
             self._paint_subtitle(p, r, a)
@@ -452,7 +488,7 @@ class CompactView:
         else:
             self._paint_idle(p, r, a)
         p.restore()
-        if m != "activity":
+        if m not in ("activity", "record"):
             self._paint_dots(p, r, alpha)
 
     def _paint_dots(self, p, r, alpha):
@@ -564,6 +600,7 @@ class CompactView:
             p.drawText(QtCore.QRectF(x - tw, r.y(), tw + 2, r.height()), Qt.AlignmentFlag.AlignVCenter, temp)
             f = icon_font(13)
             if fam:
+                f = QtGui.QFont(f)           # 复制一份：icon_font 返回的是缓存对象，不能直接改
                 f.setFamilies([fam, "Segoe Fluent Icons", "Segoe UI Symbol"])
             p.setFont(f)
             p.drawText(QtCore.QRectF(x - tw - 22, r.y(), 20, r.height()), Qt.AlignmentFlag.AlignCenter, glyph)
@@ -717,3 +754,69 @@ class CompactView:
             sw = avail - tw - 10
             p.drawText(QtCore.QRectF(x + tw + 10, r.y(), sw, r.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                        fm2.elidedText(sub, Qt.TextElideMode.ElideRight, int(sw)))
+
+    def _paint_record(self, p, r, a):
+        """收起态录屏胶囊：呼吸红点（暂停时换成暂停图标）+ 计时 + 暂停/继续 + 停止。"""
+        rec = self.rec or {}
+        paused = rec.get("state") == "paused"
+        cy = r.center().y()
+        x = r.x() + 12
+        if paused:
+            p.setFont(icon_font(14))
+            c = QtGui.QColor(REC_RED)
+            c.setAlphaF(a)
+            p.setPen(c)
+            p.drawText(QtCore.QRectF(x - 1, r.y(), 18, r.height()), Qt.AlignmentFlag.AlignCenter, G.PAUSE)
+        else:
+            t = time.monotonic()
+            pulse = 0.5 + 0.5 * math.sin(t * 3.6)
+            p.setPen(Qt.PenStyle.NoPen)
+            c = QtGui.QColor(REC_RED)
+            c.setAlphaF((0.22 + 0.28 * (1 - pulse)) * a)
+            p.setBrush(c)
+            rad = 6.0 + 5.0 * pulse
+            p.drawEllipse(QtCore.QPointF(x + 8, cy), rad, rad)
+            c2 = QtGui.QColor(REC_RED)
+            c2.setAlphaF(a)
+            p.setBrush(c2)
+            p.drawEllipse(QtCore.QPointF(x + 8, cy), 5.2, 5.2)
+        x += 18
+        txt = _rec_fmt(float(rec.get("elapsed") or 0.0))
+        p.setFont(ui_font(13.5, W.DemiBold, num=True))
+        p.setPen(theme.text(a * (0.58 if paused else 1.0)))
+        fm = QtGui.QFontMetrics(p.font())
+        tw = fm.horizontalAdvance(txt)
+        p.drawText(QtCore.QRectF(x, r.y(), tw + 4, r.height()),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, txt)
+        x += tw
+        if paused:
+            p.setFont(ui_font(11, W.Medium))
+            p.setPen(theme.text2(a))
+            fm2 = QtGui.QFontMetrics(p.font())
+            pw = fm2.horizontalAdvance("已暂停")
+            p.drawText(QtCore.QRectF(x + 8, r.y(), pw + 4, r.height()),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "已暂停")
+            x += 8 + pw
+        # 右侧按钮：暂停/继续（普通图标 + 悬停圆底）、停止（红色圆底 + 白色方块）
+        sr = QtCore.QRectF(r.right() - 5 - 26, cy - 13, 26, 26)
+        pr = QtCore.QRectF(sr.left() - 2 - 26, cy - 13, 26, 26)
+        self.rec_stop_rect = sr
+        self.rec_pause_rect = pr
+        if self.rec_hover == "pause":
+            p.setPen(Qt.PenStyle.NoPen)
+            hv = theme.hover()
+            hv.setAlphaF(hv.alphaF() * a)
+            p.setBrush(hv)
+            p.drawEllipse(pr.adjusted(1, 1, -1, -1))
+        p.setFont(icon_font(12.5))
+        p.setPen(theme.text(0.92 * a))
+        p.drawText(pr, Qt.AlignmentFlag.AlignCenter, G.PLAY if paused else G.PAUSE)
+        sc = QtGui.QColor(REC_RED)
+        sc = sc.lighter(112 if self.rec_hover == "stop" else 100)
+        sc.setAlphaF(a)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(sc)
+        p.drawEllipse(sr.adjusted(1, 1, -1, -1))
+        p.setBrush(QtGui.QColor(255, 255, 255, round(255 * a)))
+        sq = QtCore.QRectF(sr.center().x() - 4, sr.center().y() - 4, 8, 8)
+        p.drawRoundedRect(sq, 1.8, 1.8)

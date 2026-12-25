@@ -99,11 +99,11 @@ class Backdrop(QtCore.QObject):
 
     def __init__(self):
         super().__init__()
-        # (模糊小图, 对应的全局逻辑区域, 亮度)；整体替换，主线程读到的总是一致的一组
-        self.state: tuple = (None, QtCore.QRect(), 0.5)
+        # (模糊小图, 对应的全局逻辑区域, 亮度, 预放大到物理像素的大图)；整体替换，主线程读到的总是一致的一组
+        self.state: tuple = (None, QtCore.QRect(), 0.5, None)
         self._sig = None
         self._lock = threading.Lock()
-        self._want: tuple | None = None     # (逻辑区域, 物理区域)
+        self._want: tuple | None = None     # (逻辑区域, 物理区域, dpr)
         self._interval = 0.1
         self._wake = threading.Event()
         self._stop = False
@@ -146,7 +146,7 @@ class Backdrop(QtCore.QObject):
         py = sg.y() + round((r.y() - sg.y()) * dpr)
         phys = (px, py, round(r.width() * dpr), round(r.height() * dpr))
         with self._lock:
-            new = (QtCore.QRect(r), phys)
+            new = (QtCore.QRect(r), phys, float(dpr))
             moved = self._want is None or self._want[0] != new[0]
             self._want = new
             self._interval = interval
@@ -183,7 +183,7 @@ class Backdrop(QtCore.QObject):
                 import traceback
                 traceback.print_exc()
 
-    def _capture(self, r: QtCore.QRect, phys):
+    def _capture(self, r: QtCore.QRect, phys, dpr: float = 1.0):
         tw, th = max(2, r.width() // DOWN), max(2, r.height() // DOWN)
         toggle = self.self_exclude and self.hwnd
         if toggle:
@@ -199,16 +199,44 @@ class Backdrop(QtCore.QObject):
         img = _blur(_blur(img))
         mode = QtCore.Qt.TransformationMode.SmoothTransformation
         sig = bytes(img.scaled(8, 4, QtCore.Qt.AspectRatioMode.IgnoreAspectRatio, mode).constBits())
+        old_img, old_rect, _, _ = self.state
+        prev_sig = self._sig
+        same_rect = old_img is not None and r == old_rect
+        if same_rect and sig == prev_sig:
+            return                       # 采样区域和画面都没变：保留原状态对象，不触发重绘/淡入淡出
+        first = prev_sig is None
+        self._sig = sig
         c = img.scaled(1, 1, QtCore.Qt.AspectRatioMode.IgnoreAspectRatio, mode).pixelColor(0, 0)
         lum = 0.2126 * c.redF() + 0.7152 * c.greenF() + 0.0722 * c.blueF()
-        changed = sig != self._sig or r != self.rect
-        self._sig = sig
-        self.state = (img, QtCore.QRect(r), lum)
-        self.ready.emit(changed)
+        # 在工作线程里一次放大到物理像素，主线程绘制时直接 1:1 贴图（不再逐帧做纹理缩放采样）
+        big = img.scaled(max(1, phys[2]), max(1, phys[3]), QtCore.Qt.AspectRatioMode.IgnoreAspectRatio, mode)
+        big.setDevicePixelRatio(dpr)
+        self.state = (img, QtCore.QRect(r), lum, big)
+        # 采样区域（岛尺寸/位置）在变时画面签名必然跟着变，不能当作"内容变了"；只有同区域内容变化才淡入淡出
+        self.ready.emit(first or (same_rect and sig != prev_sig))
 
     def covers(self, grect: QtCore.QRect) -> bool:
-        tiny, rect, _ = self.state
+        tiny, rect, _ = self.state[:3]
         return tiny is not None and rect.contains(grect)
+
+    @staticmethod
+    def paint_state(p: QtGui.QPainter, path: QtGui.QPainterPath, state, window_origin: QtCore.QPoint) -> bool:
+        """把一次采样画进 path：有预放大图就 1:1 贴图（剪裁到 path），否则退回小图纹理画刷。"""
+        if not state or state[0] is None:
+            return False
+        big = state[3] if len(state) > 3 else None
+        if big is not None and not big.isNull():
+            rect = state[1]
+            p.save()
+            p.setClipPath(path)
+            p.drawImage(QtCore.QPointF(rect.x() - window_origin.x(), rect.y() - window_origin.y()), big)
+            p.restore()
+            return True
+        br = Backdrop.brush_for(state, window_origin)
+        if br is None:
+            return False
+        p.fillPath(path, br)
+        return True
 
     @staticmethod
     def brush_for(state, window_origin: QtCore.QPoint) -> QtGui.QBrush | None:
