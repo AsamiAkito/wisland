@@ -45,6 +45,7 @@ def copy_application(payload):
     sources = [ROOT / file for file in ("run.pyw", "LICENSE", "README.md", "config.example.json",
                                          "scripts/download_models.py", "wisland/live/LICENSE-YishengTranslator.txt")]
     sources.extend((ROOT / "wisland").rglob("*.py"))
+    sources.extend((ROOT / "wisland").rglob("*.ico"))
     for source in sources:
         dest = payload / source.relative_to(ROOT)
         dest.parent.mkdir(parents=True, exist_ok=True)

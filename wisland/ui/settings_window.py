@@ -113,31 +113,43 @@ class GlyphBadge(QtWidgets.QWidget, Themed, PaintCache):
 
 
 class BrandMark(QtWidgets.QWidget, Themed, PaintCache):
-    """设置窗左上角的标记：主题强调色圆角方 + 一颗小灵动岛。"""
+    """设置窗左上角的应用标记（W 字岛，与 app 图标同一稿）：品牌蓝圆角方 + 白色 W，峰顶悬一颗胶囊。"""
     def __init__(self, size: int = 34, parent=None):
         super().__init__(parent)
         self.setFixedSize(size, size)
         self._hook_theme()
 
     def paintEvent(self, e):
-        self.paint_cached((theme.pal_name,), self._draw)
+        self.paint_cached((), self._draw)
 
     def _draw(self, p: QtGui.QPainter):
         r = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        a = QtGui.QColor(theme.on_color())
         g = QtGui.QLinearGradient(r.topLeft(), r.bottomRight())
-        g.setColorAt(0, a.lighter(114))
-        g.setColorAt(1, a.darker(122))
+        g.setColorAt(0.0, QtGui.QColor("#6FA8FF"))
+        g.setColorAt(1.0, QtGui.QColor("#2C5CE2"))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(g)
-        p.drawRoundedRect(r, r.width() * 0.30, r.width() * 0.30)
-        cw, ch = r.width() * 0.60, r.height() * 0.32
-        cr = QtCore.QRectF(r.center().x() - cw / 2, r.center().y() - ch / 2, cw, ch)
-        p.setBrush(QtGui.QColor(14, 15, 19, 235))
-        p.drawRoundedRect(cr, ch / 2, ch / 2)
-        d = ch * 0.42
-        p.setBrush(QtGui.QColor(255, 255, 255, 235))
-        p.drawEllipse(QtCore.QPointF(cr.right() - ch * 0.48, cr.center().y()), d / 2, d / 2)
+        p.drawRoundedRect(r, r.width() * 58.0 / 256.0, r.width() * 58.0 / 256.0)
+        # 字形按 256 画布排版（见 wisland-icon/final/wisland-w-tile.svg），整体居中缩到 0.86
+        k = r.width() / 256.0
+
+        def m(x, y):
+            return QtCore.QPointF(r.left() + (128 + (x - 128) * 0.86) * k,
+                                  r.top() + (128 + (y - 128) * 0.86) * k)
+
+        pen = QtGui.QPen(QtGui.QColor(255, 255, 255), 36 * 0.86 * k)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        path = QtGui.QPainterPath(m(62, 78))
+        for x, y in ((92, 188), (128, 104), (164, 188), (194, 78)):
+            path.lineTo(m(x, y))
+        p.drawPath(path)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QtGui.QColor(255, 255, 255))
+        pill = QtCore.QRectF(m(100, 50), m(156, 74))
+        p.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2)
 
 
 class Divider(QtWidgets.QWidget, Themed):
@@ -514,10 +526,8 @@ class SettingsWindow(QtWidgets.QWidget):
     # ---------------- 基础 ----------------
     @staticmethod
     def _icon_path() -> str:
-        from ..core.config import DATA_DIR
-        p = DATA_DIR / "wisland.ico"
-        return str(p) if p.is_file() else ""
-
+        from .brand import icon_path
+        return icon_path()
 
     def _on_theme(self):
         self.update()

@@ -115,6 +115,8 @@ def main():
     app = QtWidgets.QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("wisland")
+    from .ui.brand import app_icon
+    app.setWindowIcon(app_icon())
     bg.init()
 
     want_settings = any(str(a).lower() == "--settings" for a in sys.argv[1:])
@@ -596,7 +598,10 @@ def main():
         compact.set_view("pet")
     island.nav.add_right_button(G.GEAR, "设置", lambda: open_settings())
 
-    tray = QtWidgets.QSystemTrayIcon(QtGui.QIcon(glyph_pixmap(G.APPS, 32, QtGui.QColor("#4f8cff"))), app)
+    _tray_icon = app_icon()
+    if _tray_icon.isNull():                     # 图标文件缺失时退回原来的蓝胶囊字形
+        _tray_icon = QtGui.QIcon(glyph_pixmap(G.APPS, 32, QtGui.QColor("#4f8cff")))
+    tray = QtWidgets.QSystemTrayIcon(_tray_icon, app)
     tray.setToolTip("wisland 灵动岛")
     tmenu = QtWidgets.QMenu()
     def foreground_island():
