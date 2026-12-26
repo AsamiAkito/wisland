@@ -115,34 +115,52 @@ def main():
     app = QtWidgets.QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("wisland")
+    from .ui.brand import app_icon
+    app.setWindowIcon(app_icon())
     bg.init()
 
+    want_settings = any(str(a).lower() == "--settings" for a in sys.argv[1:])
+    settings_flag = DATA_DIR / "open_settings.flag"
     lock = QtCore.QLockFile(str(DATA_DIR / "wisland.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(100):
+        # 已在运行：带 --settings 启动时，让正在运行的实例打开设置窗口
+        if want_settings:
+            try:
+                settings_flag.write_text(str(time.time()), encoding="utf-8")
+            except OSError:
+                pass
         print("wisland 已在运行")
         return 0
+    try:
+        settings_flag.unlink()          # 清掉上次残留的唤起请求
+    except OSError:
+        pass
     fix_autostart()
 
     from .services.audio import AudioService, BrightnessService
     from .services.clash import ClashService
+    from .services.control import InputMethodService, PowerService
+    from .services.honor_perf import HonorPerfService
     from .services.clipboard import ClipboardService
     from .services.mailcheck import MailCheckService
     from .services.media import MediaService
     from .services.notify import NotifyService
     from .services.stocks import StockService
     from .services.system import RadioService, WindowService
+    from .services.recorder import RecorderService, fmt_duration
     from .services.lyrics import LyricsService
     from .services.translate import TranslateService
     from .services.weather import WeatherService, weather_glyph
     from .ui.island import Island
     from .ui.pages.home import HomePage, MessagesPage
     from .ui.pages.info import StocksPage, WeatherPage
+    from .ui.pages.recorder import RecorderPage
     from .ui.pages.system import ControlsPage, styled_menu
     from .ui.pages.tools import ClipboardPage, TranslatePage
     from .ui.pages.usage import UsagePage
     from .ui.theme import KIND_COLORS, THEME_NAMES, G, theme
-    from .ui.widgets import glyph_pixmap
+    from .ui.widgets import fmt_bytes, glyph_pixmap
 
     theme.set_mode(cfg.get("island.theme", "auto"))
     ctx = SimpleNamespace()
@@ -150,6 +168,9 @@ def main():
     ctx.audio = AudioService()
     ctx.brightness = BrightnessService()
     ctx.radio = RadioService()
+    ctx.ime = InputMethodService()
+    ctx.power = PowerService()
+    ctx.honor = HonorPerfService()
     ctx.windows = WindowService()
     ctx.notify = NotifyService()
     ctx.stocks = StockService()
@@ -159,6 +180,7 @@ def main():
     ctx.lyrics = LyricsService()
     ctx.clipboard = ClipboardService()
     ctx.mailcheck = MailCheckService()
+    ctx.recorder = RecorderService()
     from .live.service import LiveService
     ctx.live = LiveService()
     from .learn.service import LearnService
@@ -169,7 +191,7 @@ def main():
     ctx.island = None
 
     pages = [HomePage(ctx), MessagesPage(ctx), StocksPage(ctx), WeatherPage(ctx), ControlsPage(ctx),
-             ClipboardPage(ctx), TranslatePage(ctx), UsagePage(ctx)]
+             RecorderPage(ctx), ClipboardPage(ctx), TranslatePage(ctx), UsagePage(ctx)]
     ctx.pages = {p.key: p for p in pages}
     P = ctx.pages
 
@@ -182,6 +204,61 @@ def main():
     island = Island(pages, peak_fn=peak)
     ctx.island = island
     compact = island.compact
+
+    # ---------------- 录屏 ----------------
+    rec = ctx.recorder
+
+    def sync_record_capsule():
+        """把录制状态同步到收起态胶囊（收起 / 展开都保持数据一致）。"""
+        st = rec.state
+        if st in ("recording", "paused"):
+            compact.set_recording(st, rec.elapsed())
+        elif compact.rec is not None:
+            compact.set_recording(None)
+        island._kick()
+
+    def on_rec_state(st):
+        sync_record_capsule()
+
+    def on_rec_tick(el, size):
+        if rec.state in ("recording", "paused"):
+            compact.set_recording(rec.state, el)
+            island._kick()
+
+    def on_rec_finished(info):
+        sync_record_capsule()
+        if info.get("ok"):
+            sub = f"{fmt_duration(info.get('duration', 0))} · {fmt_bytes(info.get('size', 0))}"
+            island.activity({"glyph": G.CHECK, "title": "录屏已保存", "sub": sub}, 4.0)
+        elif info.get("cancelled"):
+            island.activity({"glyph": G.TRASH, "title": "已丢弃本次录制"}, 2.2)
+        else:
+            island.activity({"glyph": G.RECORD, "title": "录屏未保存", "sub": info.get("error", "")}, 4.5)
+
+    def on_rec_warning(msg):
+        island.activity({"glyph": G.RECORD, "title": "录屏", "sub": msg}, 3.6)
+
+    def toggle_recording_hotkey():
+        st = rec.state
+        if st in ("recording", "paused"):
+            rec.stop()
+        elif st == "countdown":
+            rec.cancel()
+        else:
+            P["rec"].start_recording()
+
+    def toggle_record_pause():
+        if rec.state == "recording":
+            rec.pause()
+        elif rec.state == "paused":
+            rec.resume()
+
+    rec.state_changed.connect(on_rec_state)
+    rec.tick.connect(on_rec_tick)
+    rec.finished.connect(on_rec_finished)
+    rec.warning.connect(on_rec_warning)
+    island.record_pause_requested.connect(toggle_record_pause)
+    island.record_stop_requested.connect(rec.stop)
 
     # ---------------- 媒体 ----------------
     media_st = {"key": None, "lyr": None, "prev_view": None, "playing": False}
@@ -261,7 +338,28 @@ def main():
         island._kick()
     island.wheel_compact.connect(on_wheel)
     ctx.brightness.changed.connect(P["ctl"].set_brightness)
-    ctx.radio.changed.connect(P["ctl"].set_radio)
+    ctx.audio.output_changed.connect(P["ctl"].set_output)
+    ctx.ime.changed.connect(P["ctl"].set_ime)
+    ctx.power.changed.connect(P["ctl"].set_power)
+    ctx.honor.changed.connect(P["ctl"].set_honor)
+
+    # ---------------- 无线：连上 WLAN / 蓝牙设备时弹一条提示 ----------------
+    radio_st = {"init": True, "ssid": "", "bt": set()}
+
+    def on_radio(d):
+        P["ctl"].set_radio(d)
+        ssid = d.get("wifi_ssid") or ""
+        bt = set(d.get("bt_connected") or [])
+        if radio_st["init"]:
+            radio_st["init"] = False          # 启动时的初始状态不弹
+        else:
+            if ssid and ssid != radio_st["ssid"]:
+                island.activity({"glyph": G.WIFI, "title": f"已连接 {ssid}", "sub": "WLAN"}, 3.0)
+            for nm in sorted(bt - radio_st["bt"]):
+                island.activity({"glyph": G.BT, "title": f"已连接 {nm}", "sub": "蓝牙"}, 3.0)
+        radio_st["ssid"], radio_st["bt"] = ssid, bt
+
+    ctx.radio.changed.connect(on_radio)
 
     # ---------------- Clash ----------------
     clash_state = {"mode": None}
@@ -364,6 +462,10 @@ def main():
             ctx.actions.translate_clipboard()
         elif name == "clipboard":
             island.toggle("clip")
+        elif name == "record":
+            toggle_recording_hotkey()
+        elif name == "record_pause":
+            toggle_record_pause()
     island.hotkey.connect(on_hotkey)
 
     # ---------------- 菜单 / 托盘 ----------------
@@ -392,37 +494,62 @@ def main():
         theme.set_mode(cfg.get("island.theme", "auto"))
         island.register_hotkeys()
         P["home"].build_launcher()
+        if "rec" in P:
+            P["rec"].load_cfg()
         ctx.weather.refresh()
         island.activity({"glyph": G.CHECK, "title": "配置已重新加载"}, 1.8)
 
+    settings_win = {"w": None}
+
+    def open_settings():
+        """打开独立设置窗口：先收起灵动岛，把焦点让给设置窗口。"""
+        from .ui.settings_window import SettingsWindow
+        if island.expanded:
+            island.locks.discard("pin")
+            island.release_focus()
+            island.collapse()
+        w = settings_win["w"]
+        if w is None:
+            cb = {
+                "island": island,
+                "pages": pages,
+                "theme": lambda m: (cfg.set("island.theme", m), theme.set_mode(cfg.get("island.theme", "auto"))),
+                "expand_mode": island.set_expand_mode,
+                "passthrough": island.set_passthrough,
+                "capture": island.set_capture_visible,
+                "edge_strip": island.set_edge_strip,
+                "reset_position": island.reset_position,
+                "wake": lambda: foreground_island(),
+                "autostart_get": autostart_enabled,
+                "autostart_set": set_autostart,
+                "set_page": set_page_enabled,
+                "reload": reload_cfg,
+                "edit_config": lambda: os.startfile(str(CONFIG_PATH)),  # noqa: S606
+                "open_data": lambda: os.startfile(str(DATA_DIR)),       # noqa: S606
+                "open_rec": rec.open_output_dir,
+                "quit": app.quit,
+            }
+            w = SettingsWindow(cb)
+            settings_win["w"] = w
+        w.open_center()
+
     def build_menu(menu: QtWidgets.QMenu):
-        pm = menu.addMenu("显示页面")
-        for page in pages:
-            if page.key != "home":
-                action = pm.addAction(page.title)
-                action.setCheckable(True)
-                action.setChecked(page.key in island.nav.keys())
-                action.triggered.connect(lambda checked, k=page.key: set_page_enabled(k, checked))
-        menu.addAction("编辑配置 config.json").triggered.connect(lambda: os.startfile(str(CONFIG_PATH)))  # noqa: S606
-        menu.addAction("重新加载配置").triggered.connect(reload_cfg)
-        tm = menu.addMenu("主题")
-        for mode, label in THEME_NAMES:
-            a = tm.addAction(("✓  " if cfg.get("island.theme") == mode else "    ") + label)
-            a.triggered.connect(lambda _=False, m=mode: (cfg.set("island.theme", m), theme.set_mode(m)))
-        em = menu.addMenu("展开方式")
-        for mode, label in (("hover", "悬停展开"), ("always", "常驻展开"), ("never", "长关")):
-            a = em.addAction(("✓  " if island.expand_mode() == mode else "    ") + label)
-            a.triggered.connect(lambda _=False, m=mode: island.set_expand_mode(m))
-        a = menu.addAction("收起时显示极简细边")
-        a.setCheckable(True)
-        a.setChecked(island.edge_strip)
-        a.triggered.connect(island.set_edge_strip)
-        a = menu.addAction(("✓  " if island.passthrough() else "    ") + "可穿透")
-        a.triggered.connect(lambda: island.set_passthrough(not island.passthrough()))
-        a = menu.addAction(("✓  " if island.capture_visible() else "    ") + "参与截图")
-        a.triggered.connect(lambda: island.set_capture_visible(not island.capture_visible()))
-        a = menu.addAction(("✓  " if autostart_enabled() else "    ") + "开机自启")
-        a.triggered.connect(lambda: set_autostart(not autostart_enabled()))
+        """右键 / 托盘的快捷菜单：入口是设置窗口，这里只留最常用的动作。"""
+        menu.addAction("设置…").triggered.connect(lambda: open_settings())
+        menu.addSeparator()
+        st = rec.state
+        if st in ("recording", "paused"):
+            menu.addAction(("暂停录屏" if st == "recording" else "继续录屏") + "  (Ctrl+Alt+Space)").triggered.connect(
+                toggle_record_pause)
+            menu.addAction("停止并保存录屏  (Ctrl+Alt+R)").triggered.connect(rec.stop)
+        elif st == "countdown":
+            menu.addAction("取消录屏倒计时").triggered.connect(rec.cancel)
+        elif st == "finalizing":
+            busy_action = menu.addAction("正在保存录屏…")
+            busy_action.setEnabled(False)
+        else:
+            menu.addAction("开始录屏  (Ctrl+Alt+R)").triggered.connect(lambda: P["rec"].start_recording())
+        menu.addAction("打开录屏文件夹").triggered.connect(rec.open_output_dir)
         menu.addAction("打开数据目录").triggered.connect(lambda: os.startfile(str(DATA_DIR)))  # noqa: S606
         menu.addSeparator()
         menu.addAction("退出 wisland").triggered.connect(app.quit)
@@ -469,9 +596,12 @@ def main():
     home.a_pt.set_on(island.passthrough(), None, "可穿透")
     if island.passthrough():
         compact.set_view("pet")
-    island.nav.add_right_button(G.GEAR, "设置", lambda: show_menu(QtGui.QCursor.pos()))
+    island.nav.add_right_button(G.GEAR, "设置", lambda: open_settings())
 
-    tray = QtWidgets.QSystemTrayIcon(QtGui.QIcon(glyph_pixmap(G.APPS, 32, QtGui.QColor("#4f8cff"))), app)
+    _tray_icon = app_icon()
+    if _tray_icon.isNull():                     # 图标文件缺失时退回原来的蓝胶囊字形
+        _tray_icon = QtGui.QIcon(glyph_pixmap(G.APPS, 32, QtGui.QColor("#4f8cff")))
+    tray = QtWidgets.QSystemTrayIcon(_tray_icon, app)
     tray.setToolTip("wisland 灵动岛")
     tmenu = QtWidgets.QMenu()
     def foreground_island():
@@ -533,7 +663,7 @@ def main():
 
     # ---------------- 启动 ----------------
     island.show()
-    for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.windows, ctx.notify,
+    for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.ime, ctx.honor, ctx.windows, ctx.notify,
               ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn):
         try:
             if hasattr(s, "start"):
@@ -544,9 +674,26 @@ def main():
         ctx.stocks.start()
     fs_timer.start()
 
+    # 已运行实例监听「打开设置」请求（桌面快捷方式以 --settings 启动 → 写 flag → 这里响应）
+    def _watch_settings_flag():
+        try:
+            if settings_flag.exists():
+                settings_flag.unlink()
+                open_settings()
+        except OSError:
+            pass
+    flag_timer = QtCore.QTimer(app, interval=350, timeout=_watch_settings_flag)
+    flag_timer.start()
+    if want_settings:
+        QtCore.QTimer.singleShot(700, lambda: open_settings())
+
     def shutdown():
+        try:
+            ctx.recorder.shutdown()          # 正在录制时先尽量把文件保存下来
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
         ctx.live.stop(wait=True)
-        for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.notify, ctx.stocks,
+        for s in (ctx.media, ctx.audio, ctx.brightness, ctx.radio, ctx.ime, ctx.honor, ctx.notify, ctx.stocks,
                   ctx.weather, ctx.clash, ctx.translate, ctx.clipboard, ctx.mailcheck, ctx.learn):
             try:
                 s.stop()

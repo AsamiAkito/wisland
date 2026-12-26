@@ -22,6 +22,38 @@ def painter(w: QtWidgets.QWidget) -> QtGui.QPainter:
     return p
 
 
+class PaintCache:
+    """把整块控件画进位图缓存。
+
+    灵动岛做形变动画时整窗重绘，覆盖到的子控件每帧都会收到 paintEvent；圆角底 + 图标字体 +
+    文字排版单个要 0.3~1ms，一屏控件加起来 4~6ms，帧预算就爆了。内容和尺寸没变时直接贴位图。"""
+    _pc_key = None
+    _pc_pix = None
+
+    def paint_cached(self, key, draw):
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        dpr = float(self.devicePixelRatioF())
+        pk = (key, w, h, round(dpr, 3))
+        pix = self._pc_pix
+        if self._pc_key != pk or pix is None:
+            pix = QtGui.QPixmap(max(1, round(w * dpr)), max(1, round(h * dpr)))
+            pix.setDevicePixelRatio(dpr)
+            pix.fill(QtCore.Qt.GlobalColor.transparent)
+            qp = QtGui.QPainter(pix)
+            qp.setRenderHint(AA)
+            qp.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing)
+            qp.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+            draw(qp)
+            qp.end()
+            self._pc_pix = pix
+            self._pc_key = pk
+        p = QtGui.QPainter(self)
+        p.drawPixmap(0, 0, pix)
+        p.end()
+
+
 class Themed:
     """混入：主题切换时自动重绘。"""
     def _hook_theme(self):
@@ -92,7 +124,7 @@ class Hoverable(QtWidgets.QWidget, Themed):
         return 1.0 - 0.06 * self._press.x
 
 
-class IconButton(Hoverable):
+class IconButton(Hoverable, PaintCache):
     """圆形图标按钮：悬停时出现半透明白底。"""
     def __init__(self, glyph: str, size: int = 32, icon_px: int = 15, tip: str = "", parent=None,
                  filled: bool = False):
@@ -117,7 +149,12 @@ class IconButton(Hoverable):
             self.update()
 
     def paintEvent(self, e):
-        p = painter(self)
+        col = self.color.rgba() if self.color is not None else -1
+        key = (self.glyph, self.icon_px, self.filled, self.active, col,
+               round(self._hover.x, 3), round(self._press.x, 3), theme.pal_name)
+        self.paint_cached(key, self._draw)
+
+    def _draw(self, p: QtGui.QPainter):
         r = QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
         s = self.press_scale()
         p.translate(r.center())
@@ -142,7 +179,7 @@ class IconButton(Hoverable):
         p.drawText(r, Qt.AlignmentFlag.AlignCenter, self.glyph)
 
 
-class PillButton(Hoverable):
+class PillButton(Hoverable, PaintCache):
     """胶囊按钮：图标 + 文字。"""
     def __init__(self, text: str, glyph: str = "", parent=None, height: int = 30, primary: bool = False):
         super().__init__(parent)
@@ -154,16 +191,21 @@ class PillButton(Hoverable):
 
     def _fit(self):
         fm = QtGui.QFontMetrics(ui_font(12.5, W.Medium))
-        w = fm.horizontalAdvance(self.text) + 26 + (20 if self.glyph else 0)
+        w = fm.horizontalAdvance(self.text) + 34 + (20 if self.glyph else 0)
         self.setMinimumWidth(min(w, self.maximumWidth()))
 
     def set_text(self, t: str):
+        if t == self.text:
+            return
         self.text = t
         self._fit()
         self.update()
 
     def paintEvent(self, e):
-        p = painter(self)
+        key = (self.text, self.glyph, self.primary, round(self._hover.x, 3), round(self._press.x, 3), theme.pal_name)
+        self.paint_cached(key, self._draw)
+
+    def _draw(self, p: QtGui.QPainter):
         r = QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
         s = self.press_scale()
         p.translate(r.center())
@@ -186,7 +228,7 @@ class PillButton(Hoverable):
                    QtGui.QFontMetrics(p.font()).elidedText(self.text, Qt.TextElideMode.ElideRight, int(tw)))
 
 
-class Label(QtWidgets.QWidget, Themed):
+class Label(QtWidgets.QWidget, Themed, PaintCache):
     """主题文字：level 1/2/3 = 主/次/弱。支持省略号与可选滚动(marquee)。"""
     clicked = QtCore.Signal()
 
@@ -232,7 +274,10 @@ class Label(QtWidgets.QWidget, Themed):
         self.clicked.emit()
 
     def paintEvent(self, e):
-        p = painter(self)
+        key = (self._text, self.level, self.color.rgba() if self.color is not None else -1, theme.pal_name)
+        self.paint_cached(key, self._draw)
+
+    def _draw(self, p: QtGui.QPainter):
         p.setFont(self.font_)
         c = self.color or (theme.text() if self.level == 1 else theme.text2() if self.level == 2 else theme.text3())
         p.setPen(c)
@@ -244,7 +289,7 @@ class Label(QtWidgets.QWidget, Themed):
             p.drawText(r, self.align, fm.elidedText(self._text, Qt.TextElideMode.ElideRight, int(r.width())))
 
 
-class Slider(QtWidgets.QWidget, Themed):
+class Slider(QtWidgets.QWidget, Themed, PaintCache):
     """iOS 控制中心风格的粗滑块：整条可拖，左侧图标，填充为白色。"""
     moved = QtCore.Signal(float)        # 拖动中（0..1）
     released = QtCore.Signal(float)
@@ -320,7 +365,10 @@ class Slider(QtWidgets.QWidget, Themed):
         e.ignore()
 
     def paintEvent(self, e):
-        p = painter(self)
+        key = (self.glyph, self.label, round(clamp(self.shown.x, 0, 1), 3), theme.pal_name)
+        self.paint_cached(key, self._draw)
+
+    def _draw(self, p: QtGui.QPainter):
         r = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         rad = r.height() / 2
         path = QtGui.QPainterPath()
@@ -343,7 +391,7 @@ class Slider(QtWidgets.QWidget, Themed):
         p.drawText(r.adjusted(0, 0, -12, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, txt)
 
 
-class Tile(Hoverable):
+class Tile(Hoverable, PaintCache):
     """控制中心磁贴：圆形图标 + 标题 + 副标题；on 时图标圆为蓝色。"""
     def __init__(self, glyph: str, title: str, parent=None, height: int = 52):
         super().__init__(parent)
@@ -370,7 +418,11 @@ class Tile(Hoverable):
             self._timer.start()
 
     def paintEvent(self, e):
-        p = painter(self)
+        key = (self.glyph, self.title, self.sub, self.on, self.enabled_, round(self.on_spring.x, 3),
+               round(self._hover.x, 3), round(self._press.x, 3), theme.pal_name)
+        self.paint_cached(key, self._draw)
+
+    def _draw(self, p: QtGui.QPainter):
         r = QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
         s = self.press_scale()
         p.translate(r.center())
@@ -517,7 +569,7 @@ class Sparkline(QtWidgets.QWidget, Themed):
         p.drawPath(path)
 
 
-class Card(QtWidgets.QFrame, Themed):
+class Card(QtWidgets.QFrame, Themed, PaintCache):
     """轻卡片：极淡的白色圆角底（无描边、无分割线）。"""
     def __init__(self, parent=None, radius: float = 18, alpha: float = 1.0):
         super().__init__(parent)
@@ -526,7 +578,9 @@ class Card(QtWidgets.QFrame, Themed):
         self._hook_theme()
 
     def paintEvent(self, e):
-        p = painter(self)
+        self.paint_cached((self.radius, self.alpha, theme.pal_name), self._draw)
+
+    def _draw(self, p: QtGui.QPainter):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(theme.card(self.alpha))
         p.drawRoundedRect(QtCore.QRectF(self.rect()), self.radius, self.radius)

@@ -213,6 +213,8 @@ class Island(QtWidgets.QWidget):
     mode_changed = QtCore.Signal(str)
 
     play_pause_requested = QtCore.Signal()      # 收起态音乐视图的播放 / 暂停键
+    record_pause_requested = QtCore.Signal()    # 收起态录屏胶囊的暂停 / 继续键
+    record_stop_requested = QtCore.Signal()     # 收起态录屏胶囊的停止键
 
     def __init__(self, pages: list, peak_fn=None):
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
@@ -259,6 +261,7 @@ class Island(QtWidgets.QWidget):
         self.body = QtCore.QRectF()
         self._hover_since = None
         self._out_since = None
+        self._rec_clicked = False      # 刚点过收起态录屏键：鼠标离开灵动岛前不要因悬停自动展开（按钮会移位）
         self._press: QtCore.QPointF | None = None
         self._fs_hidden = False
         self._prev_fg = None
@@ -313,7 +316,29 @@ class Island(QtWidgets.QWidget):
 
         self._place_initial()
         self.refresh_pages()
+        self._warm_q: list = []
+        QtCore.QTimer.singleShot(1100, self._start_warm_pages)
         QtGui.QGuiApplication.instance().screenRemoved.connect(self._screen_removed)
+
+    # ================================================================ 启动预热
+    def _start_warm_pages(self):
+        """启动后空闲时把其余页面离屏渲染一遍（每次一页，间隔 40ms）。
+        字形光栅化 + 控件绘制缓存提前建好，首次切到某页（尤其控制页）不会卡一下。"""
+        cur = self.stack.currentWidget()
+        self._warm_q = [pg for pg in self.pages if pg is not cur]
+        QtCore.QTimer.singleShot(0, self._warm_next_page)
+
+    def _warm_next_page(self):
+        if not self._warm_q:
+            return
+        pg = self._warm_q.pop(0)
+        try:
+            pg.resize(max(1, int(EXP_W - 2 * PAD)), max(1, int(pg.preferred_height())))
+            pg.grab()
+        except Exception:  # noqa: BLE001
+            pass
+        if self._warm_q:
+            QtCore.QTimer.singleShot(40, self._warm_next_page)
 
     # ================================================================ 屏幕 / 位置
     def _pick_screen(self) -> QtGui.QScreen:
@@ -469,9 +494,11 @@ class Island(QtWidgets.QWidget):
             if self.expanded:
                 self._defer_show(self.pages[i])
         if self.expanded:
+            # 切页是"从完整的面板变成另一个完整的面板"：临界阻尼（ratio 1.0）平滑收尾。
+            # 欠阻尼弹簧在回弹越过目标时会被 _floor_on 直接钉在目标值上（速度清零），看起来像动画被"截断"卡一下。
             w, h = self.target_size()
-            self.sw.to(w, 440, 0.6)
-            self.sh.to(h, 440, 0.6)
+            self.sw.to(w, 420, 1.0)
+            self.sh.to(h, 420, 1.0)
         self._kick()
 
     def _defer_show(self, pg):
@@ -482,7 +509,7 @@ class Island(QtWidgets.QWidget):
         """页面内容高度变化时由页面调用。"""
         if self.expanded:
             w, h = self.target_size()
-            self.sh.to(h, 440, 0.62)
+            self.sh.to(h, 420, 1.0)
             self._kick()
 
     def activity(self, act: dict, duration: float = 2.4):
@@ -1045,21 +1072,19 @@ class Island(QtWidgets.QWidget):
         base_opacity = p.opacity()
         # 2) 毛玻璃底（新截图与上一张交叉淡入，避免跳变）
         state = self.backdrop.state
-        br = self.backdrop.brush_for(state, self._win_origin)
+        has = state[0] is not None
         fade = (time.perf_counter() - self._bd_fade_t0) / 0.25 if self._bd_prev is not None else 1.0
         if fade < 1.0:
-            prev = self.backdrop.brush_for(self._bd_prev, self._win_origin)
-            if prev is not None:
-                p.fillPath(path, prev)
-            if br is not None:
+            self.backdrop.paint_state(p, path, self._bd_prev, self._win_origin)
+            if has:
                 p.setOpacity(base_opacity * max(0.0, fade))
-                p.fillPath(path, br)
+                self.backdrop.paint_state(p, path, state, self._win_origin)
                 p.setOpacity(base_opacity)
         else:
             if crossfade:
                 self._bd_prev = None
-            if br is not None:
-                p.fillPath(path, br)
+            if has:
+                self.backdrop.paint_state(p, path, state, self._win_origin)
             else:
                 p.fillPath(path, QtGui.QColor(128, 128, 128, 200))
         if crossfade:
@@ -1122,6 +1147,8 @@ class Island(QtWidgets.QWidget):
             return
         inside = self._inside(QtGui.QCursor.pos())
         now = time.monotonic()
+        if not inside:
+            self._rec_clicked = False
         if not self.expanded and not self.edge_strip:
             # 收起时（任何展开方式）：鼠标靠近就把水滴"挤"一下，离开后带回弹地恢复
             # 只有鼠标进入灵动岛范围才挤压；越靠近中心挤压越强（边缘处几乎不变形）。
@@ -1149,6 +1176,16 @@ class Island(QtWidgets.QWidget):
         if on_btn and not self.expanded:
             self._hover_since = None              # 在播放键上停留不展开
             return
+        rec_kind = None
+        if inside and not self.expanded and self.compact.mode() == "record" and not self.passthrough():
+            rec_kind = self._on_record_button(QtCore.QPointF(QtGui.QCursor.pos()) - QtCore.QPointF(self._win_origin))
+        rk = rec_kind or ""
+        if rk != self.compact.rec_hover:
+            self.compact.rec_hover = rk
+            self._kick()
+        if rec_kind and not self.expanded:
+            self._hover_since = None              # 在录屏控制键上停留：不展开，只做悬停反馈
+            return
         if inside and self.passthrough():
             inside = False                        # 可穿透：鼠标视为不在灵动岛上（只响应右键）
             self._hover_since = None
@@ -1156,13 +1193,16 @@ class Island(QtWidgets.QWidget):
                 return
         if inside:
             self._out_since = None
-            if not self.expanded and self.expand_mode() != "never":
+            if not self.expanded and self.expand_mode() != "never" and not self._rec_clicked:
                 if self._hover_since is None:
                     self._hover_since = now
                 elif (now - self._hover_since) * 1000 >= cfg.get("island.hover_expand_ms", 220) \
                         and not (user32.GetAsyncKeyState(0x01) & 0x8000):
                     self._hover_since = None
-                    self.expand()
+                    if self.compact.mode() == "record" and "rec" in self.nav.keys():
+                        self.expand("rec")    # 录制中悬停：直接打开录屏页看计时与音量
+                    else:
+                        self.expand()
         else:
             self._hover_since = None
             if self.expanded:
@@ -1196,24 +1236,57 @@ class Island(QtWidgets.QWidget):
         return (not self.edge_strip and r is not None and not self.expanded and self.compact.mode() == "media"
                 and r.adjusted(-6, -8, 6, 8).contains(local))
 
+    def _on_record_button(self, local: QtCore.QPointF) -> str | None:
+        """收起态录屏胶囊上的暂停 / 停止键（命中返回 "pause" / "stop"）。"""
+        if self.expanded or self.edge_strip or self.compact.mode() != "record":
+            return None
+        for kind, r in (("pause", self.compact.rec_pause_rect), ("stop", self.compact.rec_stop_rect)):
+            if r is not None and r.adjusted(-4, -6, 4, 6).contains(local):
+                return kind
+        return None
+
     def mouseReleaseEvent(self, e):
         self.lp_timer.stop()
+        if self._press is not None:
+            k_now = self._on_record_button(e.position())
+            k_down = self._on_record_button(self._press)
+            if k_now and k_now == k_down:
+                self._press = None
+                self._click_timer.stop()
+                self._rec_clicked = True
+                if k_now == "pause":
+                    self.record_pause_requested.emit()
+                else:
+                    self.record_stop_requested.emit()
+                return
         if self._press is not None and self._on_play_button(e.position()) and self._on_play_button(self._press):
             self._press = None
             self.play_pause_requested.emit()
             return
-        if self._press is not None and self.mode == "anchored" and not self.expanded \
-                and self.expand_mode() != "never":
+        if self._press is not None and self.mode == "anchored" and not self.expanded:
             self._click_timer.start(QtWidgets.QApplication.doubleClickInterval())
         self._press = None
 
     def _single_click(self):
-        if self.mode == "anchored" and not self.expanded and self.expand_mode() != "never":
-            self.expand()
+        if self.mode == "anchored" and not self.expanded:
+            if self.expand_mode() == "never":
+                # 长关时单击不再"没反应"：给一条提示，告诉用户双击就能恢复
+                self.activity({"glyph": G.EYE_OFF, "title": "长关模式", "sub": "双击灵动岛恢复展开"}, 2.8)
+                return
+            page = "rec" if (self.compact.mode() == "record" and "rec" in self.nav.keys()) else None
+            self.expand(page)
             self.locks.add("pin")
             QtCore.QTimer.singleShot(600, lambda: self.locks.discard("pin"))
 
     def mouseDoubleClickEvent(self, e):
+        k = self._on_record_button(e.position())
+        if e.button() == Qt.MouseButton.LeftButton and k:
+            self._rec_clicked = True
+            if k == "pause":
+                self.record_pause_requested.emit()
+            else:
+                self.record_stop_requested.emit()
+            return
         if e.button() == Qt.MouseButton.LeftButton and self._on_play_button(e.position()):
             self.play_pause_requested.emit()       # 快速连点播放键：当作第二次点击，不切换长关
             return
@@ -1310,6 +1383,28 @@ class Island(QtWidgets.QWidget):
         if on and not self.expanded:
             self.expand()
         self.pin_changed.emit(bool(on))
+
+    def reset_position(self):
+        """复位：回到主屏顶部居中（设置窗口「复位到顶部居中」用）。"""
+        if self.mode == "drag":
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self.scr = QtGui.QGuiApplication.primaryScreen()
+        self.edge = "top"
+        self.pos_frac = 0.5
+        self.mode = "anchored"
+        self.drips.clear()
+        self.fx.snap(0)
+        self.fy.snap(0)
+        self.gap.snap(0)
+        self.neck_edge = "top"
+        self.neck_s.snap(1)
+        screens = QtGui.QGuiApplication.screens()
+        cfg.set("island.edge", "top", save=False)
+        cfg.set("island.pos", 0.5, save=False)
+        cfg.set("island.screen_name", self.scr.name(), save=False)
+        cfg.set("island.screen", screens.index(self.scr) if self.scr in screens else 0)
+        self._update_geometry(force=True)
+        self._kick()
 
     def wheelEvent(self, e):
         if not self.expanded:

@@ -17,12 +17,66 @@ from wisland.core.config import cfg, expand
 
 
 # ======================================================================
+# 播放设备枚举（后台线程）
+# ======================================================================
+_adev_tls = threading.local()
+
+
+def _enum_render_devices() -> tuple[list[dict], str | None]:
+    """枚举活动播放设备（只读 FriendlyName）+ 默认播放设备 id。
+
+    只查「活动的渲染端点」，不遍历全部属性，几毫秒就能完成；仍在独立工作线程里跑（MTA），
+    不占用主线程 COM。线程内缓存 IMMDeviceEnumerator，避免每次重新激活 COM 对象。"""
+    from ctypes import byref
+    import comtypes
+    from comtypes import GUID
+    from pycaw.api.mmdeviceapi import IMMDeviceEnumerator
+    from pycaw.api.mmdeviceapi.depend import PROPERTYKEY
+    from pycaw.constants import CLSID_MMDeviceEnumerator, DEVICE_STATE, EDataFlow, STGM
+
+    enum = getattr(_adev_tls, "enum", None)
+    if enum is None:
+        enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator,
+                                         comtypes.CLSCTX_INPROC_SERVER)
+        _adev_tls.enum = enum
+        _adev_tls.pkey = PROPERTYKEY(GUID("{a45c254e-df1c-4efd-8020-67d146a850e0}"), 14)
+    pkey = _adev_tls.pkey
+
+    default_id = None
+    try:
+        default_id = enum.GetDefaultAudioEndpoint(0, 1).GetId()
+    except Exception:  # noqa: BLE001
+        pass
+    out: list[dict] = []
+    coll = enum.EnumAudioEndpoints(EDataFlow.eRender.value, DEVICE_STATE.ACTIVE.value)
+    for i in range(coll.GetCount()):
+        try:
+            dev = coll.Item(i)
+            did = dev.GetId()
+            store = dev.OpenPropertyStore(STGM.STGM_READ.value)
+            pv = store.GetValue(byref(pkey))
+            try:
+                name = (pv.GetValue() or "").strip()
+            finally:
+                try:
+                    pv.clear()
+                except Exception:  # noqa: BLE001
+                    pass
+            out.append({"id": did, "name": name or "未知设备", "default": did == default_id})
+        except Exception:  # noqa: BLE001
+            continue
+    out.sort(key=lambda x: (not x["default"], x["name"]))
+    return out, default_id
+
+
+# ======================================================================
 # 音量
 # ======================================================================
 class AudioService(QtCore.QObject):
-    """默认播放设备的主音量。所有 COM 调用只在主线程。"""
+    """默认播放设备的主音量 + 播放设备切换。音量 COM 只在主线程；设备枚举在后台线程。"""
 
     volume_changed = QtCore.Signal(float, bool)   # (0..1, muted)
+    output_changed = QtCore.Signal(dict)          # 默认播放设备变化：{id, name}
 
     POLL_MS = 250
     DEVICE_CHECK_S = 3.0
@@ -35,6 +89,14 @@ class AudioService(QtCore.QObject):
         self._meter = None    # IAudioMeterInformation
         self._last = None     # (volume, muted)
         self._last_dev_check = 0.0
+        self._out_id = None   # 当前默认播放设备 id（用于发现设备变化）
+        self._out_name = ""
+        self._out_last = None
+        self._devices: list[dict] = []        # 最近一次后台枚举到的活动播放设备（缓存）
+        self._devices_busy = False
+        self._devices_again = False
+        self._dev_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wisland-adev",
+                                            initializer=_init_worker)
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(self.POLL_MS)
         self._timer.timeout.connect(self._poll)
@@ -83,6 +145,9 @@ class AudioService(QtCore.QObject):
             dev_id = self._enum.GetDefaultAudioEndpoint(0, 1).GetId()
             if dev_id != self._dev_id or self._vol is None:
                 self._acquire()
+            if dev_id != self._out_id:
+                self._out_id = dev_id
+                self.refresh_outputs()
         except Exception:  # noqa: BLE001
             self._vol = self._meter = None
             self._dev_id = None
@@ -110,10 +175,15 @@ class AudioService(QtCore.QObject):
     def start(self):
         self._acquire()
         self._poll()
+        try:
+            self.refresh_outputs()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
         self._timer.start()
 
     def stop(self):
         self._timer.stop()
+        self._dev_exec.shutdown(wait=False, cancel_futures=True)
 
     def _poll(self):
         try:
@@ -166,6 +236,77 @@ class AudioService(QtCore.QObject):
             self._meter = None
             self._vol = None
             return 0.0
+
+    # ---------------- 播放设备（输出） ----------------
+    def output_devices(self) -> list[dict]:
+        """缓存的可用播放设备：[{id, name, default}]，默认设备排第一。不阻塞主线程。"""
+        if not self._devices:
+            self.refresh_outputs()
+        return [dict(d) for d in self._devices]
+
+    def current_output(self) -> dict | None:
+        """当前默认播放设备（缓存）：{id, name}；还没枚举过时返回 None。"""
+        if self._out_last is None:
+            return None
+        return {"id": self._out_id, "name": self._out_name}
+
+    def refresh_outputs(self) -> None:
+        """后台重新枚举播放设备 / 默认设备（合并重复请求）；有变化时主线程发 output_changed。"""
+        if self._devices_busy:
+            self._devices_again = True
+            return
+        self._devices_busy = True
+        try:
+            self._dev_exec.submit(self._probe_outputs)
+        except RuntimeError:
+            self._devices_busy = False
+
+    def _probe_outputs(self):
+        try:
+            res = _enum_render_devices()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            res = None
+        ui(lambda: self._apply_outputs(res))
+
+    def _apply_outputs(self, res):
+        self._devices_busy = False
+        if res is not None:
+            devs, default_id = res
+            self._devices = devs
+            info = None
+            if default_id:
+                name = next((d["name"] for d in devs if d["id"] == default_id), "")
+                info = {"id": default_id, "name": name or self._out_name or "播放设备"}
+            key = (info or {}).get("id"), (info or {}).get("name")
+            if key != self._out_last:
+                self._out_last = key
+                self._out_id = (info or {}).get("id")
+                self._out_name = (info or {}).get("name", "")
+                self.output_changed.emit(dict(info) if info else {})
+        if self._devices_again:
+            self._devices_again = False
+            self.refresh_outputs()
+
+    def set_output_device(self, dev_id: str) -> bool:
+        """把默认播放设备切到 dev_id（控制台 / 多媒体 / 通信三个角色一起切）。"""
+        try:
+            from pycaw.pycaw import AudioUtilities
+            from pycaw.constants import ERole
+            AudioUtilities.SetDefaultDevice(dev_id, [ERole.eConsole, ERole.eMultimedia, ERole.eCommunications])
+            self._vol = self._meter = None       # 重新绑定新设备的音量控制
+            self._acquire()
+            # 先用缓存里的设备名立即更新界面，再让后台确认一次完整列表
+            name = next((d["name"] for d in self._devices if d["id"] == dev_id), self._out_name)
+            self._out_id, self._out_name = dev_id, name
+            self._out_last = (dev_id, name)
+            self.output_changed.emit({"id": dev_id, "name": name})
+            self.refresh_outputs()
+            self._notify_soon()
+            return True
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            return False
 
 
 # ======================================================================

@@ -41,6 +41,8 @@ DEFAULTS: dict = {
         "toggle": "Ctrl+Alt+I",
         "translate": "Ctrl+Alt+J",
         "clipboard": "Ctrl+Alt+V",
+        "record": "Ctrl+Alt+R",        # 开始 / 停止录制
+        "record_pause": "Ctrl+Alt+Space",  # 暂停 / 继续录制（Ctrl+Alt+P 常被其它程序占用）
     },
     "media": {
         "auto_show": True,           # 开始播放时收起态自动切到音乐（暂停 8 秒后切回）
@@ -127,6 +129,22 @@ DEFAULTS: dict = {
         "source": "",
     },
     "clipboard": {"max": 10},      # 只保留最近 10 条（置顶的不计）
+    "recorder": {
+        "ffmpeg_path": "",               # 留空自动查找 PATH / ~/.local/ffmpeg/bin 等位置
+        "output_dir": "data/recordings",  # 录制文件保存目录（相对项目根目录或绝对路径）
+        "mode": "full",                  # full 全屏 / region 区域 / window 窗口
+        "quality": "standard",           # light 轻量 / standard 高清 / high 原画
+        "fps": 30,                       # 24 / 30 / 60
+        "cursor": True,                  # 是否录入鼠标指针
+        "system_audio": True,            # 录入系统声音（WASAPI loopback）
+        "microphone": False,             # 录入麦克风
+        "mic_device": "",                # 麦克风设备名，留空用默认麦克风
+        "mic_gain": 1.0,                 # 麦克风音量倍率（与系统声音混音时）
+        "countdown": 3,                  # 点击开始后的倒计时秒数，0 = 立即开始
+        "screen_index": 0,               # 全屏 / 区域模式录制的显示器序号
+        "last_region": None,             # 上次框选的区域（自动记忆）
+        "last_window": None,             # 上次选择的窗口（自动记忆）
+    },
     "launcher": [
         {"name": "文件资源管理器", "path": "C:/Windows/explorer.exe"},
     ],
