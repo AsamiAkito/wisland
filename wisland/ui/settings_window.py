@@ -277,6 +277,7 @@ class ThemePicker(QtWidgets.QWidget, Themed):
         self.labels = {m: n for m, n in modes}
         self.mode = "auto"
         self._hover = -1
+        self._press = -1
         rows = (len(self.modes) + self.COLS - 1) // self.COLS
         self.setFixedSize(self.COLS * self.CARD_W + (self.COLS - 1) * self.GAP,
                           rows * self.CARD_H + (rows - 1) * self.GAP)
@@ -303,6 +304,18 @@ class ThemePicker(QtWidgets.QWidget, Themed):
             self.mode = mode
             self.update()
 
+    def mousePressEvent(self, e):
+        # 必须自己接住按下事件：不接的话 QWidget 默认实现会 ignore 并冒泡到
+        # SettingsWindow.mousePressEvent 的 startSystemMove()，进入系统拖动循环后
+        # 原地单击的松开事件被吞掉，卡片"点了没反应 / 要拖一下才切换"。
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._press = self._hit(e.position())
+            self._hover = self._press
+            self.update()
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
     def mouseMoveEvent(self, e):
         i = self._hit(e.position())
         if i != self._hover:
@@ -318,21 +331,29 @@ class ThemePicker(QtWidgets.QWidget, Themed):
         if e.button() != Qt.MouseButton.LeftButton:
             return
         i = self._hit(e.position())
-        if i >= 0:
+        was = self._press
+        self._press = -1
+        if was != -1 or i != -1:
+            self._hover = i
+            self.update()
+        if i >= 0 and i == was:
             m = self.modes[i]
             if m != self.mode:
                 self.mode = m
                 self.update()
                 self.changed.emit(m)
+        e.accept()
 
     def paintEvent(self, e):
         p = painter(self)
         for i, (m, r) in enumerate(self._rects()):
-            self._paint_card(p, r, m, i == self._hover, m == self.mode)
+            self._paint_card(p, r, m, i == self._hover, m == self.mode, i == self._press)
         p.end()
 
-    def _paint_card(self, p: QtGui.QPainter, r: QtCore.QRectF, mode: str, hover: bool, selected: bool):
+    def _paint_card(self, p: QtGui.QPainter, r: QtCore.QRectF, mode: str, hover: bool, selected: bool, pressed: bool = False):
         rr = r.adjusted(1, 1, -1, -1)
+        if pressed and not selected:
+            rr = rr.adjusted(2, 2, -2, -2)          # 按下时轻微内缩，给一点"按下去"的手感
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(theme.hover() if hover and not selected else theme.card(0.55 if not selected else 0.85))
         p.drawRoundedRect(rr, 14, 14)
@@ -496,6 +517,7 @@ class SettingsWindow(QtWidgets.QWidget):
         from ..core.config import DATA_DIR
         p = DATA_DIR / "wisland.ico"
         return str(p) if p.is_file() else ""
+
 
     def _on_theme(self):
         self.update()
